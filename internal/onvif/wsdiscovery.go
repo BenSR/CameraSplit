@@ -184,15 +184,28 @@ func (w *WSDiscoveryResponder) sendByeAll() {
 }
 
 // sendFromCamera sends a UDP datagram sourced from cam.Channel.BindIP when configured
-// (ensuring MacVLAN / dedicated-IP cameras reply from their own IP & MAC on the LAN).
+// (ensuring MacVLAN / dedicated-IP cameras reply from their own IP & MAC on the camera VLAN
+// and never leak multicast Hello/Bye announcements onto a separate Management DHCP NIC).
 func (w *WSDiscoveryResponder) sendFromCamera(cam CameraIdentity, dst *net.UDPAddr, payload []byte) error {
 	if cam.Channel.BindIP != "" {
-		laddr := &net.UDPAddr{IP: net.ParseIP(cam.Channel.BindIP), Port: 0}
-		c, err := net.DialUDP("udp4", laddr, dst)
-		if err == nil {
-			defer c.Close()
-			_, err = c.Write(payload)
-			return err
+		bindIP := net.ParseIP(cam.Channel.BindIP).To4()
+		if bindIP != nil {
+			laddr := &net.UDPAddr{IP: bindIP, Port: 0}
+			c, err := net.DialUDP("udp4", laddr, dst)
+			if err == nil {
+				defer c.Close()
+				if dst.IP != nil && dst.IP.IsMulticast() {
+					if raw, rerr := c.SyscallConn(); rerr == nil {
+						var mreqn syscall.IPMreqn
+						copy(mreqn.Address[:], bindIP)
+						_ = raw.Control(func(fd uintptr) {
+							_ = syscall.SetsockoptIPMreqn(int(fd), syscall.IPPROTO_IP, syscall.IP_MULTICAST_IF, &mreqn)
+						})
+					}
+				}
+				_, err = c.Write(payload)
+				return err
+			}
 		}
 	}
 	if w.conn != nil {
@@ -351,14 +364,15 @@ func listenMulticastReusable(addr *net.UDPAddr, iface *net.Interface) (*net.UDPC
 		_ = udpConn.Close()
 		return nil, err
 	}
-	var mreq syscall.IPMreq
-	copy(mreq.Multiaddr[:], addr.IP.To4())
+	var mreqn syscall.IPMreqn
+	copy(mreqn.Multiaddr[:], addr.IP.To4())
 	if iface != nil {
+		mreqn.Ifindex = int32(iface.Index)
 		if addrs, err := iface.Addrs(); err == nil {
 			for _, a := range addrs {
 				if ipNet, ok := a.(*net.IPNet); ok {
 					if v4 := ipNet.IP.To4(); v4 != nil {
-						copy(mreq.Interface[:], v4)
+						copy(mreqn.Address[:], v4)
 						break
 					}
 				}
@@ -367,7 +381,7 @@ func listenMulticastReusable(addr *net.UDPAddr, iface *net.Interface) (*net.UDPC
 	}
 	var joinErr error
 	if err := rawConn.Control(func(fd uintptr) {
-		joinErr = syscall.SetsockoptIPMreq(int(fd), syscall.IPPROTO_IP, syscall.IP_ADD_MEMBERSHIP, &mreq)
+		joinErr = syscall.SetsockoptIPMreqn(int(fd), syscall.IPPROTO_IP, syscall.IP_ADD_MEMBERSHIP, &mreqn)
 	}); err != nil {
 		_ = udpConn.Close()
 		return nil, err

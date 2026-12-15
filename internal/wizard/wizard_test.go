@@ -16,7 +16,7 @@ func TestWizardMacVLANWithDiscoveryAndSystemd(t *testing.T) {
 
 	input := strings.Join([]string{
 		"1",             // Step 1: Model: DS-7216HUHI-K2
-		"1",             // Step 2: DVR on same LAN
+		"2",             // Step 2: Single-NIC Appliance (shared Management + Cameras)
 		"192.168.10.64", // Step 3: DVR host
 		"",              // HTTP 80
 		"",              // RTSP 554
@@ -53,7 +53,7 @@ func TestWizardMacVLANWithDiscoveryAndSystemd(t *testing.T) {
 		NoColor:    true,
 		ListIfaces: func() []map[string]string {
 			return []map[string]string{
-				{"name": "eno1", "ip": "192.168.10.20", "cidr": "192.168.10.20/24", "subnet": "192.168.10.0/24", "mac": "aa:bb:cc:dd:ee:ff", "carrier": "up"},
+				{"name": "eno1", "ip": "192.168.10.20", "cidr": "192.168.10.20/24", "subnet": "192.168.10.0/24", "mac": "aa:bb:cc:dd:ee:ff", "carrier": "up", "state": "up"},
 			}
 		},
 		DefaultIface: func() string { return "eno1" },
@@ -128,16 +128,99 @@ func TestWizardMacVLANWithDiscoveryAndSystemd(t *testing.T) {
 	}
 }
 
+func TestWizardDualNICSwitchManagementAndCamera(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "camerasplit.yaml")
+
+	// Appliance on switch:
+	//   enp1s0 -> Management (normal UDM DHCP 192.168.1.50/24, gw 192.168.1.1, SSH active)
+	//   enp2s0 -> Dedicated Camera Traffic NIC to switch/UDM (ADMIN DOWN / unaddressed, untagged Camera VLAN 192.168.20.0/24)
+	input := strings.Join([]string{
+		"1",               // Step 1: DS-7216HUHI-K2
+		"",                // Step 2: accept default 1 (Dual-NIC Appliance — Management DHCP + Dedicated Camera NIC)
+		"",                // accept auto-suggested enp2s0 (enp1s0 Management NIC excluded!)
+		"192.168.1.64",    // Step 3: DVR on the switch/network
+		"",                // HTTP 80
+		"",                // RTSP 554
+		"",                // admin
+		"CamPass!",        // pass
+		"n",               // skip live discovery in unit test
+		"1",               // Step 4: keep all 16 channels
+		"y",               // motion events
+		"1",               // Step 5: MacVLAN (no NIC re-prompt since enp2s0 chosen in Step 2!)
+		"0",               // untagged (switch port already on Camera VLAN)
+		"192.168.20.0/24", // Camera VLAN subnet
+		"",                // accept auto-guessed gateway 192.168.20.1 (NOT Management's 192.168.1.1!)
+		"",                // accept auto-suggested ip_start 192.168.20.201
+		"1",               // ports 8000/8554
+		"y",               // WS-Discovery
+		"1",               // Step 6: Auth: DVR creds
+		"1",               // RTSP: passthrough
+		"y",               // Web UI
+		"",                // Web port 8090
+		"y",               // Step 7: Save
+		"2",               // Cutover: Stage for UDM cutover
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	var staged bool
+
+	w := New(Options{
+		ConfigPath: cfgPath,
+		BinaryPath: "/usr/local/bin/camerasplit",
+		In:         strings.NewReader(input),
+		Out:        &out,
+		IsRoot:     true,
+		NoColor:    true,
+		ListIfaces: func() []map[string]string {
+			return []map[string]string{
+				{"name": "enp1s0", "ip": "192.168.1.50", "cidr": "192.168.1.50/24", "subnet": "192.168.1.0/24", "mac": "00:e0:4c:00:00:01", "carrier": "up", "state": "up"},
+				{"name": "enp2s0", "ip": "", "cidr": "", "subnet": "", "mac": "00:e0:4c:00:00:02", "carrier": "down", "state": "down"},
+			}
+		},
+		DefaultIface: func() string { return "enp1s0" },
+		DefaultGW:    func() string { return "192.168.1.1" },
+		PrimaryIP:    func() string { return "192.168.1.50" },
+		ActiveSSHFn:  func() (string, string) { return "enp1s0", "192.168.1.50" },
+		StageSvcFn: func(binaryPath, configPath string, withNetSetup bool) error {
+			staged = true
+			return nil
+		},
+	})
+
+	cfg, err := w.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Dual-NIC Switch Wizard.Run failed: %v\nOutput:\n%s", err, out.String())
+	}
+	if !staged {
+		t.Fatalf("expected StageSvcFn to be called")
+	}
+	if cfg.Network.DVRPort.Enabled {
+		t.Errorf("expected DVRPort disabled for switch-connected Dual-NIC appliance")
+	}
+	if cfg.Network.Interface != "enp2s0" || cfg.Network.VLANID != 0 {
+		t.Errorf("expected dedicated Camera NIC enp2s0 untagged, got iface=%s vlan=%d", cfg.Network.Interface, cfg.Network.VLANID)
+	}
+	if cfg.Network.MacVLAN.Gateway != "192.168.20.1" {
+		t.Errorf("expected smart gateway default 192.168.20.1 (not management 192.168.1.1), got %s", cfg.Network.MacVLAN.Gateway)
+	}
+	if cfg.Channels[0].BindIP != "192.168.20.201" || cfg.Channels[15].BindIP != "192.168.20.216" {
+		t.Errorf("unexpected camera IPs: ch1=%s ch16=%s", cfg.Channels[0].BindIP, cfg.Channels[15].BindIP)
+	}
+	if !strings.Contains(out.String(), "ADMIN DOWN") || !strings.Contains(out.String(), "Management NIC  : enp1s0") || !strings.Contains(out.String(), "Camera NIC      : enp2s0") {
+		t.Errorf("expected ADMIN DOWN label and Management/Camera NIC summary in output:\n%s", out.String())
+	}
+}
+
 func TestWizardDualNICDVRProxyPortPreSetupAndStagedCutover(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "camerasplit.yaml")
 
-	// Simulate 4-NIC server over SSH on enp1s0:
+	// Simulate 4-NIC server over SSH on enp1s0 with optional Isolated DVR Proxy Port:
 	//   enp1s0 -> Active SSH + UDM uplink (stays on UDM DHCP; excluded from DVR NIC picker!)
 	//   enp2s0 -> Direct cable to Hikvision DS-7216HUHI-K2 (LINK UP, VLAN 50, built-in DHCP 10.72.16.10, Web proxy :8091)
 	//   enp3s0, enp4s0 -> unused spare ports
 	input := strings.Join([]string{
 		"1",               // Step 1: DS-7216HUHI-K2 (16ch)
-		"2",               // Step 2: Dedicated DVR Proxy NIC!
+		"3",               // Step 2: Option 3 = Isolated DVR Proxy Port!
 		"",                // accept auto-suggested DVR NIC (enp2s0 — LINK UP; enp1s0 excluded!)
 		"50",              // DVR Port VLAN 50
 		"1",               // Built-in isolated DHCP server (10.72.16.1/24 -> 10.72.16.10)
@@ -181,10 +264,10 @@ func TestWizardDualNICDVRProxyPortPreSetupAndStagedCutover(t *testing.T) {
 		NoColor:    true,
 		ListIfaces: func() []map[string]string {
 			return []map[string]string{
-				{"name": "enp1s0", "ip": "192.168.1.50", "cidr": "192.168.1.50/24", "subnet": "192.168.1.0/24", "mac": "00:e0:4c:00:00:01", "carrier": "up"},
-				{"name": "enp2s0", "ip": "", "cidr": "", "subnet": "", "mac": "00:e0:4c:00:00:02", "carrier": "up"},
-				{"name": "enp3s0", "ip": "", "cidr": "", "subnet": "", "mac": "00:e0:4c:00:00:03", "carrier": "down"},
-				{"name": "enp4s0", "ip": "", "cidr": "", "subnet": "", "mac": "00:e0:4c:00:00:04", "carrier": "down"},
+				{"name": "enp1s0", "ip": "192.168.1.50", "cidr": "192.168.1.50/24", "subnet": "192.168.1.0/24", "mac": "00:e0:4c:00:00:01", "carrier": "up", "state": "up"},
+				{"name": "enp2s0", "ip": "", "cidr": "", "subnet": "", "mac": "00:e0:4c:00:00:02", "carrier": "up", "state": "up"},
+				{"name": "enp3s0", "ip": "", "cidr": "", "subnet": "", "mac": "00:e0:4c:00:00:03", "carrier": "down", "state": "down"},
+				{"name": "enp4s0", "ip": "", "cidr": "", "subnet": "", "mac": "00:e0:4c:00:00:04", "carrier": "down", "state": "down"},
 			}
 		},
 		DefaultIface: func() string { return "enp1s0" },
@@ -267,7 +350,7 @@ func TestWizardMultiPortAndChannelEditor(t *testing.T) {
 
 	input := strings.Join([]string{
 		"3",                   // Step 1: Model: 4-channel
-		"1",                   // Step 2: DVR on same LAN
+		"2",                   // Step 2: Single-NIC Appliance
 		"10.0.0.50",           // Step 3: DVR host
 		"",                    // HTTP 80
 		"",                    // RTSP 554

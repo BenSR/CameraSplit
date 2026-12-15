@@ -162,4 +162,42 @@ func TestDVRPortOnlyScriptNeverTouchesMacVLANOrUplink(t *testing.T) {
 	}
 }
 
+func TestDedicatedCameraNICUntaggedBringUp(t *testing.T) {
+	// Appliance topology: enp1s0 = Management (normal DHCP, never touched),
+	// enp2s0 = Dedicated Camera Traffic NIC to switch/UDM (untagged Camera VLAN 192.168.20.0/24).
+	cfg := config.DefaultDS7216Config("192.168.1.64", "admin", "pw", 4)
+	cfg.Network.Mode = config.NetworkModeMacVLAN
+	cfg.Network.Interface = "enp2s0"
+	cfg.Network.VLANID = 0
+	cfg.Network.MacVLAN = config.MacVLANConfig{
+		Subnet:  "192.168.20.0/24",
+		Gateway: "192.168.20.1",
+		IPStart: "192.168.20.201",
+	}
+	for i := range cfg.Channels {
+		cfg.Channels[i].BindIP = ""
+		cfg.Channels[i].ONVIFPort = 8000
+		cfg.Channels[i].RTSPPort = 8554
+	}
+	cfg.ApplyDefaults()
+
+	script, err := GenerateSetupScript(cfg)
+	if err != nil {
+		t.Fatalf("GenerateSetupScript failed: %v", err)
+	}
+	for _, want := range []string{
+		"ip link set enp2s0 up",
+		"sysctl -w net.ipv4.conf.enp2s0.arp_ignore=1",
+		"sysctl -w net.ipv4.conf.enp2s0.arp_announce=2",
+		"ip link add cs_cam01 link enp2s0 address 02:c5:72:16:00:01 type macvlan mode bridge",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("setup script missing %q\nGot:\n%s", want, script)
+		}
+	}
+	if strings.Contains(script, "ip addr flush dev enp2s0") || strings.Contains(script, "enp1s0") {
+		t.Errorf("script must never flush camera/management IP or touch enp1s0:\n%s", script)
+	}
+}
+
 

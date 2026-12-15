@@ -169,46 +169,58 @@ Open the embedded Web Dashboard at **`http://<your-x86-box-ip>:8090`**.
 
 ---
 
-## Zero-Lockout Cutover Playbook (Over SSH — No Monitor, No Cable Swaps)
+## Recommended Appliance Topology & Zero-Lockout Setup (Dual-NIC to Switch / UDM)
 
-You do **not** need to move Ethernet cables between ports or risk losing SSH access during cutover.
+The cleanest way to run CameraSplit on a dedicated multi-NIC x86 appliance is to plug **two Ethernet ports** into your switch / UDM:
 
-**Why this works seamlessly:**
-- **Port 1 (Uplink, e.g., `enp1s0`) stays on UDM DHCP permanently** (given a Fixed IP reservation in UniFi Network). CameraSplit **never flushes** your uplink NIC's own IP or default route — it detects your active SSH interface via `$SSH_CONNECTION`, locks it out of DVR port selection, and attaches virtual cameras (`cs_cam*`) and optional tagged VLANs (`enp1s0.20`) purely as child interfaces with independent source-policy routing tables (`1001+`).
-- **Port 2 (DVR Proxy Port, e.g., `enp2s0`)** is plugged directly into the Hikvision DVR from the start.
-- **Ports 3 & 4** stay completely untouched (optional spare/rescue ports if you ever want a fallback UDM DHCP port).
+```
+┌───────────────────────────────────────────────────────────┐
+│                x86 Linux Appliance (CameraSplit)          │
+│                                                           │
+│  Port 1 (enp1s0) ──► Management LAN (Normal UDM DHCP)     │
+│                      SSH :22, Web UI :8090, OS updates    │
+│                      (100% untouched by CameraSplit)      │
+│                                                           │
+│  Port 2 (enp2s0) ──► Switch / UDM Camera Traffic Port     │
+│                      Dedicated L2 carrier for cs_cam01..N │
+│                      (no OS DHCP needed; zero SSH risk)   │
+└───────────────────────────────────────────────────────────┘
+```
 
-### Step-by-Step Cutover Sequence
+**Why this layout is completely hassle-free:**
+- **Zero SSH lockout, zero cable swaps:** Port 1 (`enp1s0`) stays on normal UDM DHCP permanently. CameraSplit detects your active SSH NIC via `$SSH_CONNECTION`, excludes it from Camera NIC selection, and never flushes or modifies it.
+- **No Linux DHCP conflict on Port 2:** Leave Port 2 (`enp2s0`) unconfigured in Debian/DietPi/Ubuntu — `camerasplit net setup` automatically brings `enp2s0` administratively `UP` at L2, applies ARP isolation (`arp_ignore=1`, `arp_announce=2`), creates the virtual MacVLAN cameras (`cs_cam01..cs_camN`) with per-camera routing tables (`1001+`), and binds WS-Discovery multicast (`239.255.255.250:3702`) strictly to the Camera network so multicast never leaks onto Management.
+- **No VLAN tagging required on Linux** (optional): Just set Switch Port 2's **Native VLAN** to your Camera VLAN in UniFi Network and leave `vlan_id: 0` in CameraSplit.
 
-1. **Plug cables ONCE (before powering on or installing):**
-   - **Port 1 (`enp1s0`)** &rarr; UDM / UniFi switch (gets a normal UDM DHCP lease right away).
-   - **Port 2 (`enp2s0`)** &rarr; Hikvision DVR Ethernet port directly.
-2. **SSH into the Linux box over Port 1:**
+### Step-by-Step Setup Sequence (Over SSH — No Monitor Needed)
+
+1. **Plug both cables into your switch / UDM:**
+   - **Port 1 (`enp1s0`)** &rarr; Switch port on your **Management / Default LAN** (normal DHCP).
+   - **Port 2 (`enp2s0`)** &rarr; Switch port for **Camera Traffic / UDM Protect**.
+2. **SSH into the appliance over Port 1:**
    ```bash
-   ssh root@<udm-dhcp-ip>
+   ssh root@<management-dhcp-ip>
    ```
-3. **Run the one-line installer & SSH-safe wizard:**
+3. **Run the one-line installer & interactive wizard:**
    ```bash
    curl -fsSL https://raw.githubusercontent.com/BenSR/CameraSplit/main/scripts/get-camerasplit.sh | sudo bash
    ```
    Inside the 7-step wizard:
    - The banner confirms **`Active SSH : enp1s0 (<ip>) — PROTECTED`**.
-   - **Step 2 (Pre-Setup DVR Port):** Select **Dedicated spare NIC** &rarr; `enp1s0` is automatically excluded, and `enp2s0` (`LINK UP`) is auto-selected. Answer **`Y`** to bring up **only** `enp2s0` immediately (your SSH session on `enp1s0` is untouched).
-   - **Step 3 (Auto-Discovery):** CameraSplit connects directly over `enp2s0` to discover your Hikvision channels and flag any H.265 streams. *(If using CameraSplit's built-in DHCP server on `enp2s0` and the DVR hasn't leased `10.72.16.10` yet, skip live discovery here and re-run `sudo camerasplit setup` &rarr; "Re-run auto-discovery" once the service starts.)*
-   - **Step 5 (UDM Uplink):** Select `enp1s0 [ACTIVE SSH - UDM DHCP]` as the MacVLAN uplink (untagged, or a tagged Camera VLAN such as `20`).
+   - **Step 2 (Appliance Wiring):** Accept the default **`1) Dual-NIC Appliance`** &rarr; pick **`enp2s0`** as your dedicated Camera Traffic NIC (`enp1s0` is automatically excluded).
+   - **Step 3 (Hikvision DVR):** Enter your Hikvision DVR's IP on the network and run live ISAPI auto-discovery (automatically detects exact channel count, names, resolutions, and flags any H.265 channels).
+   - **Step 5 (Camera Network):** Choose **MacVLAN**, set `VLAN ID = 0` (if Switch Port 2 already has Native VLAN = Cameras, or enter your VLAN ID if trunked), enter your Camera subnet (e.g. `192.168.20.0/24`), accept the auto-suggested UDM gateway (`192.168.20.1`) and camera IP range (`192.168.20.201+`).
    - **Step 7 (Safe Cutover Menu):** Choose:
-     - **Option 1 (`Go live NOW`)** — if your UDM DHCP pool is already clear of the virtual camera IPs, **or**
-     - **Option 2 (`Stage for UDM cutover`)** — installs and enables `camerasplit.service` **without** bringing up MacVLAN interfaces yet, so you can safely apply your UDM changes first while staying logged in over SSH.
-4. **Apply UDM settings (only ~2 minutes, SSH stays alive throughout):**
-   - Follow steps 1–2 of the **UDM Configuration Guide** below: set a **Fixed IP** for Port 1, shrink the UDM DHCP range so the virtual camera IPs are outside DHCP, and *(if using a tagged Camera VLAN)* keep **Native VLAN** untagged on Port 1 while tagging your Camera VLAN.
-5. **Flip the switch (if you chose Option 2 / Staged Cutover):**
+     - **Option 1 (`Go live NOW`)** if your UDM Camera VLAN DHCP range is already clear of `.201+`, **or**
+     - **Option 2 (`Stage for UDM cutover`)** to install & enable `camerasplit.service` without starting MacVLAN yet until you finish the UDM port/DHCP settings below.
+4. **If you chose Option 2 (Staged Cutover), start CameraSplit after updating UDM:**
    ```bash
    sudo systemctl start camerasplit
    sudo camerasplit net status --config /etc/camerasplit/camerasplit.yaml
    ```
-6. **Verify & Adopt:**
-   - Open **`http://<x86-ip>:8091`** (DVR Admin Web Proxy) if any channels need switching from H.265 to H.264.
-   - Open **`http://<x86-ip>:8090`** (CameraSplit Dashboard) to verify live snapshots, then adopt all cameras in **UniFi Protect**.
+5. **Verify & Adopt:** Open **`http://<management-dhcp-ip>:8090`** to inspect live snapshots, then adopt all cameras in **UniFi Protect**.
+
+See also [configs/camerasplit.dualnic-switch.example.yaml](configs/camerasplit.dualnic-switch.example.yaml). *(Single-NIC shared uplink and Isolated Direct-Cable DVR Proxy Port remain supported as Options 2 & 3 in Step 2 of `camerasplit setup`.)*
 
 ---
 
@@ -216,42 +228,40 @@ You do **not** need to move Ethernet cables between ports or risk losing SSH acc
 
 Follow these steps in **UniFi Network** and **UniFi Protect** on your UDM so all virtual cameras adopt cleanly and stay rock-solid.
 
-### 1. Reserve a Static IP & Carve Out a DHCP-Free Range (MacVLAN Mode)
+### 1. Carve Out a DHCP-Free Range on Your Camera Network (MacVLAN Mode)
 
-In **MacVLAN mode**, each virtual camera gets its own static LAN IP (e.g., `.201` onward). Make sure the UDM's DHCP server will never assign those same IPs to other devices:
+In **MacVLAN mode**, each virtual camera gets its own static IP (e.g., `.201` onward). Make sure the UDM's DHCP server will never assign those same IPs to other devices:
 
-1. Open **UniFi Network &rarr; Client Devices**, select your Linux x86 box &rarr; **Settings** &rarr; enable **Fixed IP Address** (e.g., `192.168.1.50`).
-2. Open **UniFi Network &rarr; Settings &rarr; Networks &rarr; [Your LAN or Camera VLAN] &rarr; DHCP Service Management**:
-   - Shrink the **DHCP Range** so there is a clean block of unused IPs for your cameras:
-     - Example for up to ~50 cameras on a `/24`: set **DHCP Range** to `192.168.1.6` – `192.168.1.199`, leaving `192.168.1.201` – `192.168.1.254` free for CameraSplit.
-     - Example for 64+ cameras on a `/24`: set **DHCP Range** to `192.168.1.6` – `192.168.1.120`, leaving `.121` – `.254` free.
+1. *(Optional)* Open **UniFi Network &rarr; Client Devices**, select your appliance's **Management NIC** (`enp1s0`) &rarr; **Settings** &rarr; enable **Fixed IP Address** so your SSH / Web Dashboard URL never changes.
+2. Open **UniFi Network &rarr; Settings &rarr; Networks &rarr; [Your Camera VLAN or LAN] &rarr; DHCP Service Management**:
+   - Shrink the **DHCP Range** so there is a clean block of unused IPs for your virtual cameras:
+     - Example for up to ~50 cameras on a `/24`: set **DHCP Range** to `.6` – `.199`, leaving `.201` – `.254` free for CameraSplit.
+     - Example for 64+ cameras on a `/24`: set **DHCP Range** to `.6` – `.120`, leaving `.121` – `.254` free.
 3. Click **Apply Changes**.
 
-### 2. Configure the UDM Switch Port Connected to Your x86 Box
+### 2. Configure the Switch / UDM Ports Connected to Your Appliance
 
-Open **UniFi Network &rarr; UniFi Devices &rarr; [Your UDM or Switch] &rarr; Port Manager** and click the port plugged into your x86 server's uplink NIC (`enp1s0` / `eno1`):
+Open **UniFi Network &rarr; UniFi Devices &rarr; [Your Switch or UDM] &rarr; Port Manager**:
 
-- **Option A — Untagged (x86 box & virtual cameras on the same VLAN/network as Protect):**
-  - **Native VLAN / Network:** Your LAN or Camera VLAN (e.g., `Default` or `Cameras`).
-  - **Tagged VLAN Management:** `Block All` (or `Allow All`).
-- **Option B — Tagged Camera VLAN (keep SSH/Web UI on Management LAN, put virtual cameras on a dedicated Camera VLAN, e.g., VLAN `20`):**
-  - **Native VLAN / Network:** `Default` (your Management LAN — keeps SSH `:22`, Web Dashboard `:8090`, and DVR Admin Proxy `:8091` reachable).
-  - **Tagged VLAN Management:** `Custom` &rarr; allow your Camera VLAN (e.g., `VLAN 20`) — or `Allow All`.
-  - In `camerasplit setup` (or `camerasplit.yaml`), set `network.vlan_id: 20` and set `macvlan.subnet` / `gateway` / `ip_start` to your Camera VLAN's subnet.
-- **Required Port Settings (for MacVLAN Mode):**
+- **Port 1 — Management NIC (`enp1s0`):**
+  - **Native VLAN / Network:** `Default` (your Management LAN — normal DHCP; carries SSH `:22` and CameraSplit Dashboard `:8090`).
+  - **Tagged VLAN Management:** `Block All` (no camera traffic needed on this port).
+- **Port 2 — Dedicated Camera Traffic NIC (`enp2s0`):**
+  - **Native VLAN / Network:** Your **Camera VLAN** (or `Default` if cameras live on the main LAN). With Native VLAN set here, leave `vlan_id: 0` in CameraSplit. *(Alternatively, if you prefer a tagged trunk, set Tagged VLAN Management to allow your Camera VLAN and set `network.vlan_id` to match.)*
   - **Port Isolation:** **OFF**
-  - **MAC Address Filter / Restrict by MAC:** **OFF** — in MacVLAN mode, your x86 box's single uplink port presents `N + 1` distinct MAC addresses (the host NIC MAC plus one virtual MAC per enabled camera).
-  - **No UDM VLAN needed for the Hikvision DVR:** When using CameraSplit's **Dedicated DVR Proxy Port** (`enp2s0`), the Hikvision is plugged directly into NIC #2 on the x86 box and never touches the UDM.
+  - **MAC Address Filter / Restrict by MAC:** **OFF** — in MacVLAN mode, Port 2 presents one unique virtual MAC address per enabled camera (`02:C5:72:16:XX:YY`).
+- *(Single-NIC alternative)* If using only one cable to the switch, set **Native VLAN** = `Default` (Management DHCP), **Tagged VLAN Management** = allow your Camera VLAN, and set `network.vlan_id` in CameraSplit to that VLAN ID.
 
-### 3. Firewall Rules (Only Needed If Cameras Are on a Locked-Down VLAN)
+### 3. Firewall Rules (Only Needed If Your Camera VLAN Is Locked Down)
 
-Because UniFi Protect runs locally on the UDM, Protect can reach VLANs hosted on the UDM directly. If you apply custom zone/firewall restrictions on your Camera VLAN:
+Because UniFi Protect runs locally on the UDM, Protect can reach VLANs hosted on the UDM directly. If you apply custom zone/firewall restrictions between VLANs:
 
 | Direction | Protocol / Ports | Purpose |
 |---|---|---|
 | UDM / Protect &rarr; Virtual Camera IPs | TCP `8000` (or `8001+` in Multi-Port), TCP `8554` (or `8555+`) | ONVIF SOAP, JPEG snapshots, and RTSP video streams |
 | UDM / Protect &harr; Camera VLAN | UDP `3702` (multicast `239.255.255.250`) | ONVIF WS-Discovery auto-discovery |
-| Admin LAN &rarr; x86 Host IP | TCP `22`, `8090`, `8091` | SSH, CameraSplit Dashboard, and Hikvision DVR Admin Web Proxy |
+| Appliance &rarr; Hikvision DVR IP | TCP `80` (ISAPI/snapshots/motion), TCP `554` (RTSP) | Pulling streams & motion alerts from the Hikvision DVR |
+| Admin LAN &rarr; Appliance Management IP (`enp1s0`) | TCP `22`, `8090` | SSH and CameraSplit Web Dashboard |
 
 > **Tip:** WS-Discovery multicast (`239.255.255.250:3702`) only propagates within the same L2 VLAN/network where Protect listens. If cameras don't auto-appear across a separate VLAN, adopt them manually in Protect using **Advanced Adoption** (`<camera-ip>:8000`, or `<x86-ip>:<port>` in Multi-Port mode).
 
@@ -261,7 +271,7 @@ Because UniFi Protect runs locally on the UDM, Protect can reach VLANs hosted on
 2. Turn **ON** **Discover Third-Party Cameras**.
 3. Go to **UniFi Devices**:
    - **MacVLAN Mode (Auto-Discovery):** Each enabled channel appears automatically as its own camera with a unique IP and MAC. Click **Click to Adopt** and enter your DVR/ONVIF username and password.
-   - **Multi-Port Mode / Cross-VLAN (Manual Adoption):** Click the **+** / **Advanced Adoption** option on the UniFi Devices page and enter each camera's `IP:Port` (shown on each camera card in `http://<x86-ip>:8090`).
+   - **Multi-Port Mode / Cross-VLAN (Manual Adoption):** Click the **+** / **Advanced Adoption** option on the UniFi Devices page and enter each camera's `IP:Port` (shown on each camera card in `http://<management-ip>:8090`).
 4. *(Optional)* Pair adopted cameras with a **UniFi AI Port** for UniFi AI Person/Vehicle/License Plate detections.
 5. *(Note)* If you change resolution, FPS, or codec on a Hikvision channel later, **remove and re-adopt** that camera in UniFi Protect so Protect refreshes the stream profiles.
 

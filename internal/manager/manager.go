@@ -272,14 +272,24 @@ func (m *Manager) startLocked(parentCtx context.Context) error {
 		m.cameras[ch.ID] = inst
 	}
 
-	// Start WS-Discovery multicast responder strictly on the UDM/UniFi uplink interface
+	// Start WS-Discovery multicast responder strictly on the UDM/UniFi camera network.
+	// In MacVLAN mode, prefer the first active MacVLAN interface (cs_camXX) because a dedicated
+	// camera traffic NIC (e.g. enp2s0) often has no host IP of its own — joining on cs_camXX
+	// ensures IGMP reports carry a valid Camera VLAN source IP and never join on Management DHCP.
 	if cfg.Network.WSDiscovery && len(wsdIdentities) > 0 {
-		wsd := onvif.NewWSDiscoveryResponder(cfg.Network.EffectiveUplinkInterface(), wsdIdentities, m.logger)
+		wsdIface := cfg.Network.EffectiveUplinkInterface()
+		if cfg.Network.Mode == config.NetworkModeMacVLAN {
+			camIface := network.InterfaceName(wsdIdentities[0].Channel.ID)
+			if _, err := net.InterfaceByName(camIface); err == nil {
+				wsdIface = camIface
+			}
+		}
+		wsd := onvif.NewWSDiscoveryResponder(wsdIface, wsdIdentities, m.logger)
 		if err := wsd.Start(ctx); err != nil {
 			m.logger.Warn("WS-Discovery UDP 3702 listener could not bind (manual adoption in UniFi Protect still works)", "error", err)
 		} else {
 			m.wsd = wsd
-			m.logger.Info("WS-Discovery responder active", "cameras", len(wsdIdentities), "iface", cfg.Network.EffectiveUplinkInterface())
+			m.logger.Info("WS-Discovery responder active", "cameras", len(wsdIdentities), "iface", wsdIface)
 		}
 	}
 

@@ -1,0 +1,55 @@
+# CameraSplit — Dual-NIC Appliance on Switch Example
+#
+# Physical wiring (two standard Ethernet cables into your UniFi switch / UDM):
+#   NIC 1 (enp1s0) -> Switch Port on Management LAN (normal UDM DHCP)
+#                     Carries SSH (:22), CameraSplit Web Dashboard (:8090), OS updates.
+#                     CameraSplit NEVER touches or flushes enp1s0.
+#   NIC 2 (enp2s0) -> Switch Port dedicated to Camera Traffic / UDM Protect VLAN
+#                     Leave unconfigured (no OS DHCP) — CameraSplit brings enp2s0 UP at L2
+#                     and attaches all virtual MacVLAN cameras (cs_cam01..cs_camN) to it.
+#   Hikvision DVR  -> Connected on your network / switch (reachable from the appliance).
+
+dvr:
+  model: DS-7216HUHI-K2
+  host: 192.168.1.64          # IP of your Hikvision DVR/NVR on the network
+  http_port: 80
+  rtsp_port: 554
+  username: admin
+  password: "CHANGE_ME"
+  motion_events: true
+
+network:
+  mode: macvlan               # Dedicated IP + unique L2 MAC per virtual camera
+  interface: enp2s0           # Dedicated Camera Traffic NIC (Management stays on enp1s0 DHCP)
+  vlan_id: 0                  # 0 = switch port already sets Native VLAN = Cameras (or set e.g. 20 if trunked)
+  ws_discovery: true
+  macvlan:
+    subnet: 192.168.20.0/24   # Your Camera VLAN / Protect subnet (or Management subnet if flat)
+    gateway: 192.168.20.1     # UDM gateway IP for the Camera network
+    ip_start: 192.168.20.201  # First camera IP (outside UDM DHCP range; scales to any channel count)
+    auto_setup: false         # Managed cleanly by systemd ExecStartPre (`camerasplit net setup`)
+  dvr_port:
+    enabled: false            # Not needed when Hikvision is on the switch/network
+
+onvif:
+  auth_mode: validate         # Uses DVR credentials by default
+
+rtsp:
+  mode: passthrough           # Zero-copy TCP passthrough (~15-25 MB RAM for 16 streams)
+
+web:
+  enabled: true
+  listen: ":8090"             # Reachable on Management DHCP NIC (http://<enp1s0-ip>:8090)
+
+# Run `sudo camerasplit setup` to auto-discover exact channel count, names, and resolutions.
+channels:
+  - id: 1
+    name: Camera 01
+    enabled: true
+    onvif_port: 8000
+    rtsp_port: 8554
+  - id: 2
+    name: Camera 02
+    enabled: true
+    onvif_port: 8000
+    rtsp_port: 8554

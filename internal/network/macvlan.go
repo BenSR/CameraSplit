@@ -176,16 +176,32 @@ func GenerateSetupScript(cfg *config.Config) (string, error) {
 		b.WriteString("\n")
 	}
 
-	// 2. Optional 802.1Q VLAN sub-interface on UDM/UniFi uplink NIC
-	if cfg.Network.VLANID > 0 {
+	// 2. Ensure the UDM/UniFi camera uplink NIC is administratively UP (important when using
+	// a dedicated unaddressed camera NIC alongside a separate Management DHCP NIC).
+	// Never flush its IP so shared-NIC setups keep their Management DHCP address untouched.
+	if len(specs) > 0 || cfg.Network.VLANID > 0 {
 		phys := strings.TrimSpace(cfg.Network.Interface)
-		eff := cfg.Network.EffectiveUplinkInterface()
-		b.WriteString(fmt.Sprintf("# Uplink 802.1Q VLAN interface (%s -> UniFi Protect VLAN %d)\n", eff, cfg.Network.VLANID))
-		b.WriteString(fmt.Sprintf("ip link set %s up\n", phys))
-		b.WriteString(fmt.Sprintf("if ! ip link show %s >/dev/null 2>&1; then\n", eff))
-		b.WriteString(fmt.Sprintf("  ip link add link %s name %s type vlan id %d\n", phys, eff, cfg.Network.VLANID))
-		b.WriteString("fi\n")
-		b.WriteString(fmt.Sprintf("ip link set %s up\n\n", eff))
+		if phys == "" && len(specs) > 0 {
+			phys = specs[0].Parent
+		}
+		if phys != "" {
+			b.WriteString(fmt.Sprintf("# Camera traffic uplink NIC (%s — never flushed; preserves Management DHCP if shared)\n", phys))
+			b.WriteString(fmt.Sprintf("ip link set %s up\n", phys))
+			b.WriteString(fmt.Sprintf("sysctl -w net.ipv4.conf.%s.arp_ignore=1 >/dev/null\n", sysctlIface(phys)))
+			b.WriteString(fmt.Sprintf("sysctl -w net.ipv4.conf.%s.arp_announce=2 >/dev/null\n", sysctlIface(phys)))
+			b.WriteString(fmt.Sprintf("sysctl -w net.ipv4.conf.%s.rp_filter=2 >/dev/null\n", sysctlIface(phys)))
+			if cfg.Network.VLANID > 0 {
+				eff := cfg.Network.EffectiveUplinkInterface()
+				b.WriteString(fmt.Sprintf("if ! ip link show %s >/dev/null 2>&1; then\n", eff))
+				b.WriteString(fmt.Sprintf("  ip link add link %s name %s type vlan id %d\n", phys, eff, cfg.Network.VLANID))
+				b.WriteString("fi\n")
+				b.WriteString(fmt.Sprintf("ip link set %s up\n", eff))
+				b.WriteString(fmt.Sprintf("sysctl -w net.ipv4.conf.%s.arp_ignore=1 >/dev/null\n", sysctlIface(eff)))
+				b.WriteString(fmt.Sprintf("sysctl -w net.ipv4.conf.%s.arp_announce=2 >/dev/null\n", sysctlIface(eff)))
+				b.WriteString(fmt.Sprintf("sysctl -w net.ipv4.conf.%s.rp_filter=2 >/dev/null\n", sysctlIface(eff)))
+			}
+			b.WriteString("\n")
+		}
 	}
 
 	// 3. Per-Camera MacVLAN Virtual Interfaces (in macvlan mode)

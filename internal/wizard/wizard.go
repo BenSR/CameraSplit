@@ -46,11 +46,12 @@ type Options struct {
 
 // Wizard drives an interactive, menu-based configuration & installation flow.
 type Wizard struct {
-	opts     Options
-	reader   *bufio.Reader
-	color    bool
-	sshIface string
-	sshIP    string
+	opts            Options
+	reader          *bufio.Reader
+	color           bool
+	sshIface        string
+	sshIP           string
+	dedicatedCamNIC string
 }
 
 // New creates an interactive setup Wizard with sensible defaults for real terminal usage.
@@ -233,15 +234,15 @@ func (w *Wizard) Run(ctx context.Context) (*config.Config, error) {
 		cfg.DVR.Model = model
 	}
 
-	// Step 2: Pre-Setup — Physical DVR Port (configured & brought up BEFORE discovery, SSH-safe!)
+	// Step 2: Appliance Network Wiring (Dual-NIC Management+Camera, Single-NIC, or Isolated DVR Proxy Port)
 	if !discoverOnly {
-		w.section(2, "Pre-Setup: Physical Wiring & Dedicated DVR Proxy Port")
+		w.section(2, "Appliance Network Wiring (Management DHCP vs Camera Traffic)")
 		if err := w.configurePreSetupDVRPort(cfg); err != nil {
 			return nil, err
 		}
 	}
 
-	// Step 3: DVR Connection & Live ISAPI Discovery (now works directly over the DVR proxy NIC!)
+	// Step 3: DVR Connection & Live ISAPI Discovery
 	w.section(3, "Hikvision DVR Connection & Auto-Discovery")
 	if err := w.configureDVR(ctx, cfg); err != nil {
 		return nil, err
@@ -254,8 +255,8 @@ func (w *Wizard) Run(ctx context.Context) (*config.Config, error) {
 			return nil, err
 		}
 
-		// Step 5: UDM / UniFi Protect Uplink Mode
-		w.section(5, "UDM / UniFi Protect Uplink Networking")
+		// Step 5: Camera Traffic Network (UDM / UniFi Protect)
+		w.section(5, "Camera Traffic Network (UDM / UniFi Protect)")
 		if err := w.configureUplinkNetworking(cfg); err != nil {
 			return nil, err
 		}
@@ -548,65 +549,109 @@ func (w *Wizard) interactiveChannelEditor(cfg *config.Config) error {
 
 func (w *Wizard) configurePreSetupDVRPort(cfg *config.Config) error {
 	ifaces := w.opts.ListIfaces()
-	uplinkDef := cfg.Network.Interface
-	if uplinkDef == "" {
-		uplinkDef = w.sshIface
-	}
-	if uplinkDef == "" {
-		uplinkDef = w.opts.DefaultIface()
+	mgmtNIC := w.sshIface
+	if mgmtNIC == "" {
+		mgmtNIC = w.opts.DefaultIface()
 	}
 
 	if w.sshIface != "" {
-		fmt.Fprintf(w.opts.Out, "  %s Your SSH uplink (%s) stays on UDM DHCP throughout setup and will never be flushed.\n\n",
+		fmt.Fprintf(w.opts.Out, "  %s Your Management NIC (%s) stays on normal UDM DHCP and will never be flushed.\n\n",
 			w.green("SSH-Safe:"), w.cyan(w.sshIface))
 	}
 
-	defDVRPort := 1
+	// Pick the smartest default based on existing config and detected NIC count.
+	defWiring := 2 // Single-NIC default if box only has 1 NIC
 	if cfg.Network.DVRPort.Enabled {
-		defDVRPort = 2
+		defWiring = 3
+	} else if len(ifaces) >= 2 {
+		defWiring = 1 // Dual-NIC appliance: Management DHCP + Dedicated Camera Traffic NIC
 	}
-	dvrPortChoice, err := w.selectMenu("How is your Hikvision DVR physically connected?", []string{
-		"On the same LAN / switch as this Linux box",
-		"Dedicated spare NIC on this multi-NIC box (Isolated DVR Proxy Port — direct cable or own VLAN)",
-	}, defDVRPort)
+
+	wiringChoice, err := w.selectMenu("How is this Linux appliance wired to your switch / UDM?", []string{
+		"Dual-NIC Appliance — Port 1 = Management (normal DHCP), Port 2 = Dedicated Camera Traffic NIC to switch/UDM  [Recommended]",
+		"Single-NIC Appliance — One Ethernet cable to switch/UDM (shared Management DHCP + Camera traffic)",
+		"Isolated DVR Proxy Port — Dedicated NIC plugged straight into Hikvision DVR (direct cable / own VLAN)",
+	}, defWiring)
 	if err != nil {
 		return err
 	}
 
-	if dvrPortChoice != 2 {
+	switch wiringChoice {
+	case 1:
 		cfg.Network.DVRPort = config.DVRPortConfig{Enabled: false}
-		return nil
-	}
-
-	if err := w.configureDVRProxyPort(cfg, ifaces, uplinkDef); err != nil {
-		return err
-	}
-
-	// Offer to bring up ONLY the DVR proxy NIC right now (never touching SSH uplink or MacVLANs)
-	// so Step 3 can auto-discover the already-connected Hikvision immediately!
-	if w.opts.IsRoot {
-		bringUp, err := w.promptYesNo(
-			fmt.Sprintf("Bring up the DVR proxy port (%s) right now so Step 3 can auto-discover your Hikvision? (SSH uplink untouched)",
-				cfg.Network.DVRPort.EffectiveInterface()),
-			true,
+		excludeMgmt := mgmtNIC
+		defCamNIC := cfg.Network.Interface
+		if defCamNIC == "" || defCamNIC == excludeMgmt {
+			defCamNIC = ""
+			for _, iface := range ifaces {
+				if iface["name"] != excludeMgmt && iface["carrier"] == "up" {
+					defCamNIC = iface["name"]
+					break
+				}
+			}
+			if defCamNIC == "" {
+				for _, iface := range ifaces {
+					if iface["name"] != excludeMgmt {
+						defCamNIC = iface["name"]
+						break
+					}
+				}
+			}
+		}
+		camNIC, _, _, err := w.selectHostInterface(
+			"Select the dedicated CAMERA TRAFFIC NIC (plugged into your switch/UDM for UniFi Protect; Management NIC excluded):",
+			ifaces, defCamNIC, excludeMgmt,
 		)
 		if err != nil {
 			return err
 		}
-		if bringUp {
-			if err := w.opts.SetupDVRPortFn(cfg); err != nil {
-				fmt.Fprintf(w.opts.Out, "%s Could not bring up DVR port yet: %v\n", w.yellow("!"), err)
-			} else {
-				fmt.Fprintf(w.opts.Out, "%s DVR proxy port %s is UP (%s). Your SSH session was untouched.\n",
-					w.green("✓"), cfg.Network.DVRPort.EffectiveInterface(), cfg.Network.DVRPort.LocalCIDR)
-				if cfg.Network.DVRPort.DHCP {
-					fmt.Fprintf(w.opts.Out, "  %s Built-in DHCP activates when camerasplit starts; if the DVR has not leased %s yet, you can skip live discovery in Step 3 and re-run discovery once running.\n",
-						w.dim("Note:"), cfg.DVR.Host)
+		cfg.Network.Interface = camNIC
+		w.dedicatedCamNIC = camNIC
+		if mgmtNIC != "" {
+			fmt.Fprintf(w.opts.Out, "  %s Management stays on %s (normal DHCP). Camera traffic will use %s.\n",
+				w.green("✓"), w.cyan(mgmtNIC), w.cyan(camNIC))
+		} else {
+			fmt.Fprintf(w.opts.Out, "  %s Camera traffic will use dedicated NIC %s.\n", w.green("✓"), w.cyan(camNIC))
+		}
+		return nil
+
+	case 2:
+		cfg.Network.DVRPort = config.DVRPortConfig{Enabled: false}
+		w.dedicatedCamNIC = ""
+		return nil
+
+	default:
+		w.dedicatedCamNIC = ""
+		if err := w.configureDVRProxyPort(cfg, ifaces, mgmtNIC); err != nil {
+			return err
+		}
+
+		// Offer to bring up ONLY the DVR proxy NIC right now (never touching SSH uplink or MacVLANs)
+		// so Step 3 can auto-discover the already-connected Hikvision immediately!
+		if w.opts.IsRoot {
+			bringUp, err := w.promptYesNo(
+				fmt.Sprintf("Bring up the DVR proxy port (%s) right now so Step 3 can auto-discover your Hikvision? (SSH uplink untouched)",
+					cfg.Network.DVRPort.EffectiveInterface()),
+				true,
+			)
+			if err != nil {
+				return err
+			}
+			if bringUp {
+				if err := w.opts.SetupDVRPortFn(cfg); err != nil {
+					fmt.Fprintf(w.opts.Out, "%s Could not bring up DVR port yet: %v\n", w.yellow("!"), err)
+				} else {
+					fmt.Fprintf(w.opts.Out, "%s DVR proxy port %s is UP (%s). Your SSH session was untouched.\n",
+						w.green("✓"), cfg.Network.DVRPort.EffectiveInterface(), cfg.Network.DVRPort.LocalCIDR)
+					if cfg.Network.DVRPort.DHCP {
+						fmt.Fprintf(w.opts.Out, "  %s Built-in DHCP activates when camerasplit starts; if the DVR has not leased %s yet, you can skip live discovery in Step 3 and re-run discovery once running.\n",
+							w.dim("Note:"), cfg.DVR.Host)
+					}
 				}
 			}
 		}
+		return nil
 	}
-	return nil
 }
 
 func (w *Wizard) configureUplinkNetworking(cfg *config.Config) error {
@@ -619,7 +664,10 @@ func (w *Wizard) configureUplinkNetworking(cfg *config.Config) error {
 		defIface = w.opts.DefaultIface()
 	}
 
-	if w.sshIface != "" {
+	if w.dedicatedCamNIC != "" {
+		fmt.Fprintf(w.opts.Out, "  %s Virtual cameras will bind to dedicated Camera Traffic NIC %s — your Management NIC stays untouched on normal DHCP.\n\n",
+			w.green("Dual-NIC:"), w.cyan(w.dedicatedCamNIC))
+	} else if w.sshIface != "" {
 		fmt.Fprintf(w.opts.Out, "  %s Virtual cameras attach as child interfaces on your uplink NIC — %s keeps its UDM DHCP IP for SSH & Dashboard.\n\n",
 			w.green("Note:"), w.cyan(w.sshIface))
 	}
@@ -632,7 +680,7 @@ func (w *Wizard) configureUplinkNetworking(cfg *config.Config) error {
 		defaultMode = 3
 	}
 
-	modeChoice, err := w.selectMenu("Choose how virtual cameras appear on your UDM / UniFi Protect uplink:", []string{
+	modeChoice, err := w.selectMenu("Choose how virtual cameras appear on your UDM / UniFi Protect network:", []string{
 		"Native Linux MacVLAN — Dedicated LAN IP + real MAC per camera  [Recommended for UniFi Auto-Discovery]",
 		"Multi-Port Mode — Single host IP, sequential ports per camera (zero host NIC changes; manual Advanced Adoption)",
 		"Static Pre-Configured IPs — You manage host interfaces/IPs yourself",
@@ -644,16 +692,32 @@ func (w *Wizard) configureUplinkNetworking(cfg *config.Config) error {
 	switch modeChoice {
 	case 1:
 		cfg.Network.Mode = config.NetworkModeMacVLAN
-		selectedIface, selectedSubnet, hostIP, err := w.selectHostInterface(
-			"Select your x86 box's UPLINK Ethernet NIC (connected to your UDM / UniFi Protect):",
-			ifaces, defIface, cfg.Network.DVRPort.Interface,
-		)
-		if err != nil {
-			return err
+		var selectedIface, selectedSubnet, hostIP string
+		if w.dedicatedCamNIC != "" {
+			selectedIface = w.dedicatedCamNIC
+			for _, iface := range ifaces {
+				if iface["name"] == selectedIface {
+					selectedSubnet = iface["subnet"]
+					hostIP = iface["ip"]
+					break
+				}
+			}
+			fmt.Fprintf(w.opts.Out, "  Using dedicated Camera Traffic NIC: %s\n", w.cyan(selectedIface))
+		} else {
+			selectedIface, selectedSubnet, hostIP, err = w.selectHostInterface(
+				"Select your x86 box's UPLINK Ethernet NIC (connected to your UDM / UniFi Protect):",
+				ifaces, defIface, cfg.Network.DVRPort.Interface,
+			)
+			if err != nil {
+				return err
+			}
 		}
 		cfg.Network.Interface = selectedIface
 
-		uplinkVLAN, err := w.promptInt("Uplink 802.1Q VLAN ID for UniFi Protect (0 = untagged)", cfg.Network.VLANID, 0, 4094)
+		uplinkVLAN, err := w.promptInt(
+			fmt.Sprintf("802.1Q VLAN ID on %s (0 = switch port already untagged on Camera VLAN, or 1-4094 if trunk)", selectedIface),
+			cfg.Network.VLANID, 0, 4094,
+		)
 		if err != nil {
 			return err
 		}
@@ -666,27 +730,28 @@ func (w *Wizard) configureUplinkNetworking(cfg *config.Config) error {
 		if defSubnet == "" {
 			defSubnet = "192.168.1.0/24"
 		}
-		subnet, err := w.promptCIDR("Uplink LAN / VLAN Subnet (CIDR)", defSubnet)
+		subnet, err := w.promptCIDR("Camera Network / VLAN Subnet (CIDR)", defSubnet)
 		if err != nil {
 			return err
 		}
 		cfg.Network.MacVLAN.Subnet = subnet
 
 		defGW := cfg.Network.MacVLAN.Gateway
-		if defGW == "" {
-			defGW = w.opts.DefaultGW()
+		if defGW == "" || !isIPInCIDR(defGW, subnet) {
+			if hostGW := w.opts.DefaultGW(); hostGW != "" && isIPInCIDR(hostGW, subnet) {
+				defGW = hostGW
+			} else {
+				defGW = guessGatewayFromSubnet(subnet)
+			}
 		}
-		if defGW == "" {
-			defGW = guessGatewayFromSubnet(subnet)
-		}
-		gw, err := w.promptIPv4("Uplink Gateway IP (UDM)", defGW)
+		gw, err := w.promptIPv4("Camera Network Gateway IP (UDM)", defGW)
 		if err != nil {
 			return err
 		}
 		cfg.Network.MacVLAN.Gateway = gw
 
 		defStart := cfg.Network.MacVLAN.IPStart
-		if defStart == "" {
+		if defStart == "" || !isIPInCIDR(defStart, subnet) {
 			defStart = network.SuggestMacVLANStartIP(subnet, len(cfg.Channels))
 		}
 		for {
@@ -914,6 +979,8 @@ func (w *Wizard) selectHostInterface(title string, ifaces []map[string]string, d
 		linkTag := "NO LINK"
 		if iface["carrier"] == "up" {
 			linkTag = w.green("LINK UP")
+		} else if iface["state"] == "down" {
+			linkTag = w.dim("ADMIN DOWN")
 		}
 		addr := iface["cidr"]
 		if addr == "" {
@@ -1045,8 +1112,14 @@ func (w *Wizard) printSummary(cfg *config.Config) {
 	fmt.Fprintf(w.opts.Out, "  Motion Bridge   : %v\n", cfg.DVR.MotionEvents)
 	fmt.Fprintf(w.opts.Out, "  Network Mode    : %s (WS-Discovery: %v)\n", cfg.Network.Mode, cfg.Network.WSDiscovery)
 	if cfg.Network.Mode == config.NetworkModeMacVLAN && firstCam != nil && lastCam != nil {
-		fmt.Fprintf(w.opts.Out, "  Uplink NIC      : %s (%s, gw %s)\n",
-			cfg.Network.EffectiveUplinkInterface(), cfg.Network.MacVLAN.Subnet, cfg.Network.MacVLAN.Gateway)
+		if w.sshIface != "" && cfg.Network.Interface != "" && cfg.Network.Interface != w.sshIface {
+			fmt.Fprintf(w.opts.Out, "  Management NIC  : %s (%s — normal UDM DHCP, untouched)\n", w.sshIface, w.sshIP)
+			fmt.Fprintf(w.opts.Out, "  Camera NIC      : %s (%s, gw %s)\n",
+				cfg.Network.EffectiveUplinkInterface(), cfg.Network.MacVLAN.Subnet, cfg.Network.MacVLAN.Gateway)
+		} else {
+			fmt.Fprintf(w.opts.Out, "  Uplink NIC      : %s (%s, gw %s)\n",
+				cfg.Network.EffectiveUplinkInterface(), cfg.Network.MacVLAN.Subnet, cfg.Network.MacVLAN.Gateway)
+		}
 		fmt.Fprintf(w.opts.Out, "  Virtual Cameras : %d enabled (%s:%d -> %s:%d)\n",
 			enabled, firstCam.BindIP, firstCam.ONVIFPort, lastCam.BindIP, lastCam.ONVIFPort)
 	} else if firstCam != nil && lastCam != nil {
@@ -1076,9 +1149,9 @@ func (w *Wizard) offerSystemApply(cfg *config.Config) {
 	}
 
 	fmt.Fprintln(w.opts.Out)
-	cutoverChoice, err := w.selectMenu("How would you like to complete cutover? (Your SSH port stays on UDM DHCP either way)", []string{
-		"Go live NOW — bring up interfaces & start camerasplit.service  [Recommended if UDM DHCP pool is already clear]",
-		"Stage for UDM cutover — install & enable systemd service WITHOUT starting MacVLAN yet (finish UDM DHCP/VLAN changes first)",
+	cutoverChoice, err := w.selectMenu("How would you like to complete cutover? (Your Management DHCP / SSH port is untouched either way)", []string{
+		"Go live NOW — bring up camera interfaces & start camerasplit.service  [Recommended if UDM DHCP pool is already clear]",
+		"Stage for UDM cutover — install & enable systemd service WITHOUT starting MacVLAN yet (finish UDM switch port / DHCP changes first)",
 		"Save config only (I will start camerasplit manually later)",
 	}, 1)
 	if err != nil {
@@ -1091,7 +1164,7 @@ func (w *Wizard) offerSystemApply(cfg *config.Config) {
 			if err := w.opts.SetupNetFn(cfg); err != nil {
 				fmt.Fprintf(w.opts.Out, "%s Linux network setup failed: %v\n", w.red("✗"), err)
 			} else {
-				fmt.Fprintf(w.opts.Out, "%s Native Linux interfaces & routes configured (SSH session preserved).\n", w.green("✓"))
+				fmt.Fprintf(w.opts.Out, "%s Native Linux interfaces & routes configured (Management DHCP / SSH preserved).\n", w.green("✓"))
 			}
 		}
 		if err := w.opts.InstallSvcFn(w.opts.BinaryPath, w.opts.ConfigPath, cfg.NeedsNetworkSetup()); err != nil {
@@ -1113,13 +1186,18 @@ func (w *Wizard) offerSystemApply(cfg *config.Config) {
 		} else {
 			fmt.Fprintf(w.opts.Out, "%s camerasplit.service is installed & enabled (NOT started yet).\n\n", w.green("✓"))
 			fmt.Fprintln(w.opts.Out, w.bold("Finish these UDM steps, then flip the switch:"))
-			fmt.Fprintf(w.opts.Out, "  1. Reserve Fixed IP %s for this box in UniFi Network.\n", w.opts.PrimaryIP())
-			if cfg.Network.Mode == config.NetworkModeMacVLAN && len(cfg.Channels) > 0 {
-				fmt.Fprintf(w.opts.Out, "  2. Shrink UDM DHCP range so %s - %s is outside DHCP.\n",
-					cfg.Channels[0].BindIP, cfg.Channels[len(cfg.Channels)-1].BindIP)
+			if w.sshIface != "" && cfg.Network.Interface != "" && cfg.Network.Interface != w.sshIface {
+				fmt.Fprintf(w.opts.Out, "  1. Management NIC (%s / %s) stays on normal DHCP (Fixed IP optional).\n", w.sshIface, w.opts.PrimaryIP())
+				fmt.Fprintf(w.opts.Out, "  2. On the switch/UDM port for Camera NIC (%s), assign your Camera VLAN with Port Isolation OFF and MAC Filter OFF.\n", cfg.Network.Interface)
+			} else {
+				fmt.Fprintf(w.opts.Out, "  1. Reserve Fixed IP %s for this box in UniFi Network.\n", w.opts.PrimaryIP())
+				if cfg.Network.VLANID > 0 {
+					fmt.Fprintf(w.opts.Out, "  2. On this box's UDM switch port, keep Native VLAN untagged and tag VLAN %d.\n", cfg.Network.VLANID)
+				}
 			}
-			if cfg.Network.VLANID > 0 {
-				fmt.Fprintf(w.opts.Out, "  3. On this box's UDM switch port, keep Native VLAN untagged and tag VLAN %d.\n", cfg.Network.VLANID)
+			if cfg.Network.Mode == config.NetworkModeMacVLAN && len(cfg.Channels) > 0 {
+				fmt.Fprintf(w.opts.Out, "  3. Shrink UDM DHCP range on %s so %s - %s is outside DHCP.\n",
+					cfg.Network.MacVLAN.Subnet, cfg.Channels[0].BindIP, cfg.Channels[len(cfg.Channels)-1].BindIP)
 			}
 			fmt.Fprintf(w.opts.Out, "  4. Start CameraSplit:  %s\n", w.cyan("sudo systemctl start camerasplit"))
 		}
@@ -1325,6 +1403,18 @@ func guessGatewayFromSubnet(cidr string) string {
 	copy(gw, base)
 	gw[3]++
 	return gw.String()
+}
+
+func isIPInCIDR(ipStr, cidr string) bool {
+	ip := net.ParseIP(strings.TrimSpace(ipStr)).To4()
+	if ip == nil {
+		return false
+	}
+	_, ipNet, err := net.ParseCIDR(strings.TrimSpace(cidr))
+	if err != nil {
+		return false
+	}
+	return ipNet.Contains(ip)
 }
 
 func checkIPRangeConflict(startIP string, count int, hostIP, dvrHost, gateway string) string {
