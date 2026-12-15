@@ -21,7 +21,7 @@ import (
 	"github.com/BenSR/CameraSplit/internal/wizard"
 )
 
-var version = "1.2.0"
+var version = "1.3.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -69,8 +69,8 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Printf(`CameraSplit %s — Hikvision DS-7216HUHI-K2 to UniFi Protect Virtual ONVIF Splitter
-Native bare-metal Linux binary (no Docker required).
+	fmt.Printf(`CameraSplit %s — Multi-Channel Hikvision DVR/NVR to UniFi Protect Virtual ONVIF Splitter
+Native bare-metal Linux binary (no Docker required; supports 1-256 channels).
 
 Usage:
   camerasplit <command> [flags]
@@ -78,15 +78,15 @@ Usage:
 Commands:
   setup       Interactive menu-driven setup wizard (recommended — no flags to memorize)
   serve       Start all virtual ONVIF cameras, RTSP/snapshot proxies, WS-Discovery, and Web UI
-  init        Non-interactive config generator (for scripts/automation)
-  discover    Query a Hikvision DVR via ISAPI to inspect channels, resolutions, and H.264/H.265 status
-  net         Manage native Linux MacVLAN interfaces, ARP isolation, policy routing, and systemd unit
-                net setup    [--config ...]  Create cs_cam01..16 MacVLAN interfaces + routes (needs root/CAP_NET_ADMIN)
-                net teardown [--config ...]  Remove CameraSplit MacVLAN interfaces + routes
+  init        Non-interactive config generator (--channels N or --discover)
+  discover    Query a Hikvision DVR/NVR via ISAPI to inspect channels, resolutions, and H.264/H.265 status
+  net         Manage native Linux MacVLAN interfaces, DVR proxy NIC, VLANs, routing, and systemd unit
+                net setup    [--config ...]  Configure DVR proxy port, VLANs, MacVLANs + routes (needs root/CAP_NET_ADMIN)
+                net teardown [--config ...]  Remove CameraSplit MacVLAN/VLAN interfaces + routes
                 net script   [--config ...]  Print the exact idempotent Linux setup script
                 net status   [--config ...]  Inspect live OS interface health
                 net systemd  [--config ...]  Print a ready-to-install systemd service unit
-  validate    Validate a YAML configuration file for MAC/UUID/port conflicts
+  validate    Validate a YAML configuration file for MAC/UUID/port/subnet conflicts
   version     Print version information
 
 Examples:

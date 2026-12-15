@@ -17,6 +17,7 @@ import (
 const (
 	DefaultModel        = "DS-7216HUHI-K2"
 	DefaultChannelCount = 16
+	MaxChannels         = 256
 	DefaultWebListen    = ":8090"
 
 	NetworkModeMultiPort = "multiport"
@@ -617,9 +618,18 @@ func (c *Config) Validate() error {
 	seenUUIDs := make(map[string]bool)
 	seenEndpoints := make(map[string]int)
 
+	var macvlanNet *net.IPNet
+	if c.Network.Mode == NetworkModeMacVLAN && strings.TrimSpace(c.Network.MacVLAN.Subnet) != "" {
+		_, parsedNet, err := net.ParseCIDR(strings.TrimSpace(c.Network.MacVLAN.Subnet))
+		if err != nil {
+			return fmt.Errorf("invalid network.macvlan.subnet %q: %w", c.Network.MacVLAN.Subnet, err)
+		}
+		macvlanNet = parsedNet
+	}
+
 	for _, ch := range c.Channels {
-		if ch.ID < 1 || ch.ID > 64 {
-			return fmt.Errorf("channel id %d out of valid range 1..64", ch.ID)
+		if ch.ID < 1 || ch.ID > MaxChannels {
+			return fmt.Errorf("channel id %d out of valid range 1..%d", ch.ID, MaxChannels)
 		}
 		if seenIDs[ch.ID] {
 			return fmt.Errorf("duplicate channel id %d", ch.ID)
@@ -664,8 +674,12 @@ func (c *Config) Validate() error {
 			if bindKey == "" {
 				return fmt.Errorf("channel %d requires bind_ip (or network.macvlan.ip_start) in %s mode", ch.ID, c.Network.Mode)
 			}
-			if net.ParseIP(bindKey) == nil {
+			parsedIP := net.ParseIP(bindKey).To4()
+			if parsedIP == nil {
 				return fmt.Errorf("channel %d has invalid bind_ip %q", ch.ID, bindKey)
+			}
+			if macvlanNet != nil && !macvlanNet.Contains(parsedIP) {
+				return fmt.Errorf("channel %d bind_ip %s is outside network.macvlan.subnet %s (pick an earlier ip_start or larger subnet)", ch.ID, bindKey, macvlanNet.String())
 			}
 		}
 

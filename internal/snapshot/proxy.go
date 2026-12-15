@@ -166,20 +166,29 @@ func renderFallbackJPEG(channelID int) []byte {
 		}
 	}
 
-	// Channel indicator pips along bottom center
+	// Channel indicator pips along bottom center (wraps neatly into rows of 16 for >16 channels)
 	count := channelID
 	if count < 1 {
 		count = 1
 	}
-	if count > 16 {
-		count = 16
+	if count > 64 {
+		count = 64
 	}
-	startX := w/2 - (count*16)/2
-	for i := 0; i < count; i++ {
-		px := startX + i*16
-		for y := h - 60; y < h-50; y++ {
-			for x := px; x < px+10; x++ {
-				img.SetRGBA(x, y, accent)
+	const perRow = 16
+	rows := (count + perRow - 1) / perRow
+	for r := 0; r < rows; r++ {
+		inRow := perRow
+		if r == rows-1 && count%perRow != 0 {
+			inRow = count % perRow
+		}
+		startX := w/2 - (inRow*16)/2
+		baseY := h - 46 - (rows-1-r)*14
+		for i := 0; i < inRow; i++ {
+			px := startX + i*16
+			for y := baseY; y < baseY+8; y++ {
+				for x := px; x < px+10; x++ {
+					img.SetRGBA(x, y, accent)
+				}
 			}
 		}
 	}

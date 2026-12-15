@@ -151,6 +151,15 @@ type xmlVideoInputChannel struct {
 	ResDesc           string `xml:"resDesc"`
 }
 
+type xmlInputProxyList struct {
+	Channels []xmlInputProxyChannel `xml:"InputProxyChannel"`
+}
+
+type xmlInputProxyChannel struct {
+	ID   int    `xml:"id"`
+	Name string `xml:"name"`
+}
+
 type xmlStreamingChannelList struct {
 	Channels []xmlStreamingChannel `xml:"StreamingChannel"`
 }
@@ -177,8 +186,9 @@ type xmlStreamingChannel struct {
 	} `xml:"Audio"`
 }
 
-// Discover queries the Hikvision DVR for device metadata, analog video input channels,
-// and main/sub streaming profiles, and flags UniFi Protect compatibility issues (such as H.265 / H.265+).
+// Discover queries the Hikvision DVR/NVR for device metadata, analog BNC inputs,
+// hybrid/NVR IP proxy channels, and main/sub streaming profiles, flagging UniFi Protect
+// compatibility issues (such as H.265 / Smart Codec).
 func (c *Client) Discover(ctx context.Context) (*DiscoveryResult, error) {
 	devInfo, err := c.GetDeviceInfo(ctx)
 	if err != nil {
@@ -231,10 +241,27 @@ func (c *Client) Discover(ctx context.Context) (*DiscoveryResult, error) {
 		}
 	}
 
-	// 2. Fetch streaming channels (101/102 .. 1601/1602) for exact resolution, fps, bitrate, codec.
+	// 1b. Best-effort fetch of hybrid/NVR IP proxy channels (e.g. IP channels 17-32 on hybrid DVRs or NVR channels).
+	var proxyInputs xmlInputProxyList
+	if err := c.getXML(ctx, "/ISAPI/ContentMgmt/InputProxy/channels", &proxyInputs); err == nil {
+		for _, pc := range proxyInputs.Channels {
+			if pc.ID <= 0 {
+				continue
+			}
+			// On Hikvision hybrid DVRs, IP channels may use IDs 1..N mapped to streaming channel (32+ID) or direct IDs;
+			// only update name if streaming channel or matching channel exists, or register if not colliding with analog BNCs.
+			if existing, ok := byID[pc.ID]; ok {
+				if name := strings.TrimSpace(pc.Name); name != "" && existing.Name == fmt.Sprintf("Camera %02d", pc.ID) {
+					existing.Name = name
+				}
+			}
+		}
+	}
+
+	// 2. Fetch streaming channels (101/102 .. N01/N02) for exact resolution, fps, bitrate, codec.
 	var streams xmlStreamingChannelList
 	if err := c.getXML(ctx, "/ISAPI/Streaming/channels", &streams); err != nil {
-		res.Warnings = append(res.Warnings, fmt.Sprintf("Could not read /ISAPI/Streaming/channels (%v); using DS-7216HUHI-K2 defaults.", err))
+		res.Warnings = append(res.Warnings, fmt.Sprintf("Could not read /ISAPI/Streaming/channels (%v); using default channel profiles.", err))
 	} else {
 		for _, sc := range streams.Channels {
 			streamID, err := strconv.Atoi(strings.TrimSpace(sc.ID))
@@ -243,7 +270,7 @@ func (c *Client) Discover(ctx context.Context) (*DiscoveryResult, error) {
 			}
 			chID := streamID / 100
 			streamType := streamID % 100 // 1 = main, 2 = sub, 3 = third
-			if chID < 1 || (streamType != 1 && streamType != 2) {
+			if chID < 1 || chID > config.MaxChannels || (streamType != 1 && streamType != 2) {
 				continue
 			}
 

@@ -33,10 +33,10 @@ func TestMacVLANSpecsAndScripts(t *testing.T) {
 	if len(specs) != 16 {
 		t.Fatalf("expected 16 specs, got %d", len(specs))
 	}
-	if specs[0].Name != "cs_cam01" || specs[0].IP != "192.168.1.201" || specs[0].RoutingTable != 201 {
+	if specs[0].Name != "cs_cam01" || specs[0].IP != "192.168.1.201" || specs[0].RoutingTable != 1001 {
 		t.Errorf("spec[0] unexpected: %+v", specs[0])
 	}
-	if specs[15].Name != "cs_cam16" || specs[15].IP != "192.168.1.216" || specs[15].RoutingTable != 216 {
+	if specs[15].Name != "cs_cam16" || specs[15].IP != "192.168.1.216" || specs[15].RoutingTable != 1016 {
 		t.Errorf("spec[15] unexpected: %+v", specs[15])
 	}
 
@@ -49,8 +49,8 @@ func TestMacVLANSpecsAndScripts(t *testing.T) {
 		"net.ipv4.conf.all.arp_announce=2",
 		"ip link add cs_cam01 link eno1 address 02:c5:72:16:00:01 type macvlan mode bridge",
 		"ip addr add 192.168.1.201/24 dev cs_cam01",
-		"ip route replace 192.168.1.0/24 dev cs_cam01 src 192.168.1.201 table 201",
-		"ip rule add from 192.168.1.201/32 table 201 pref 1001",
+		"ip route replace 192.168.1.0/24 dev cs_cam01 src 192.168.1.201 table 1001",
+		"ip rule add from 192.168.1.201/32 table 1001 pref 1001",
 		"ip link add cs_cam16 link eno1 address 02:c5:72:16:00:10 type macvlan mode bridge",
 	} {
 		if !strings.Contains(setupScript, want) {
@@ -59,8 +59,16 @@ func TestMacVLANSpecsAndScripts(t *testing.T) {
 	}
 
 	teardown := GenerateTeardownScript(cfg)
-	if !strings.Contains(teardown, "ip link del cs_cam16") || !strings.Contains(teardown, "ip route flush table 216") {
+	if !strings.Contains(teardown, "ip link del cs_cam16") || !strings.Contains(teardown, "ip route flush table 1016") {
 		t.Errorf("teardown script missing expected cleanup commands: %s", teardown)
+	}
+
+	// Verify SuggestMacVLANStartIP adapts cleanly for 64 cameras on a /24 (won't overflow .254)
+	if got := SuggestMacVLANStartIP("192.168.1.0/24", 16); got != "192.168.1.201" {
+		t.Errorf("SuggestMacVLANStartIP(16) = %s, want 192.168.1.201", got)
+	}
+	if got := SuggestMacVLANStartIP("192.168.1.0/24", 64); got == "192.168.1.201" {
+		t.Errorf("SuggestMacVLANStartIP(64) should not start at .201 (would overflow /24), got %s", got)
 	}
 
 	unit := GenerateSystemdUnit("/usr/local/bin/camerasplit", "/etc/camerasplit/camerasplit.yaml", true)

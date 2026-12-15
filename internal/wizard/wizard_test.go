@@ -216,7 +216,9 @@ func TestWizardMultiPortAndChannelEditor(t *testing.T) {
 		"n",                   // skip live discovery
 		"3",                   // interactive channel editor
 		"rename 1 Front Door", // rename ch1
-		"3-4",                 // disable ch3 & ch4
+		"add 2",               // grow from 4 -> 6 channels
+		"remove 4",            // remove ch4 -> 5 channels total (1,2,3,5,6)
+		"3",                   // disable ch3
 		"done",                // finish editor
 		"n",                   // motion events off
 		"1",                   // DVR on same LAN
@@ -249,9 +251,11 @@ func TestWizardMultiPortAndChannelEditor(t *testing.T) {
 	if cfg.Network.Mode != config.NetworkModeMultiPort || cfg.Channels[0].Name != "Front Door" {
 		t.Errorf("unexpected result: mode=%s ch1=%s", cfg.Network.Mode, cfg.Channels[0].Name)
 	}
-	if !cfg.Channels[0].Enabled || !cfg.Channels[1].Enabled || cfg.Channels[2].Enabled || cfg.Channels[3].Enabled {
-		t.Errorf("channel enable states unexpected: %v %v %v %v",
-			cfg.Channels[0].Enabled, cfg.Channels[1].Enabled, cfg.Channels[2].Enabled, cfg.Channels[3].Enabled)
+	if len(cfg.Channels) != 5 {
+		t.Fatalf("expected 5 channels after add 2 & remove 4, got %d", len(cfg.Channels))
+	}
+	if !cfg.Channels[0].Enabled || !cfg.Channels[1].Enabled || cfg.Channels[2].Enabled || !cfg.Channels[3].Enabled || !cfg.Channels[4].Enabled {
+		t.Errorf("channel enable states unexpected: %+v", cfg.Channels)
 	}
 	if cfg.Web.Listen != ":8095" || cfg.ONVIF.AuthMode != config.AuthModePassthrough || cfg.RTSP.Mode != config.RTSPModeRewrite {
 		t.Errorf("service config mismatch: web=%s auth=%s rtsp=%s", cfg.Web.Listen, cfg.ONVIF.AuthMode, cfg.RTSP.Mode)

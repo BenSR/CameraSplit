@@ -13,8 +13,9 @@ import (
 )
 
 const (
-	// RoutingTableBase is the first Linux policy routing table ID used for virtual cameras (201..264).
-	RoutingTableBase = 200
+	// RoutingTableBase is the first Linux policy routing table ID used for virtual cameras (1001..1256),
+	// safely avoiding Linux reserved routing tables 253 (default), 254 (main), and 255 (local).
+	RoutingTableBase = 1000
 	// RulePriorityBase is the starting ip rule priority for per-camera source routing.
 	RulePriorityBase = 1000
 )
@@ -485,9 +486,13 @@ func DetectDefaultGateway() string {
 	return ""
 }
 
-// SuggestMacVLANStartIP picks a sensible starting IP for 16 virtual cameras inside subnetCIDR
-// (e.g. .201 for a /24 or larger, or +10 inside smaller subnets).
-func SuggestMacVLANStartIP(subnetCIDR string) string {
+// SuggestMacVLANStartIP picks a sensible starting IP for cameraCount virtual cameras inside subnetCIDR
+// without overflowing the subnet broadcast address (e.g. .201 for <=50 cameras on a /24,
+// or earlier in the subnet when more cameras are configured).
+func SuggestMacVLANStartIP(subnetCIDR string, cameraCount int) string {
+	if cameraCount <= 0 {
+		cameraCount = 16
+	}
 	_, ipNet, err := net.ParseCIDR(strings.TrimSpace(subnetCIDR))
 	if err != nil {
 		return "192.168.1.201"
@@ -498,13 +503,26 @@ func SuggestMacVLANStartIP(subnetCIDR string) string {
 	}
 	ones, bits := ipNet.Mask.Size()
 	hostBits := bits - ones
-	if hostBits >= 8 {
-		return fmt.Sprintf("%d.%d.%d.201", base[0], base[1], base[2])
+	if hostBits < 2 {
+		return base.String()
 	}
-	ip := make(net.IP, 4)
-	copy(ip, base)
-	ip[3] += 10
-	return ip.String()
+	totalHosts := uint32(1)<<uint(hostBits) - 2 // usable hosts excluding network & broadcast
+	baseVal := uint32(base[0])<<24 | uint32(base[1])<<16 | uint32(base[2])<<8 | uint32(base[3])
+
+	var offset uint32 = 201
+	if uint32(cameraCount) > totalHosts {
+		offset = 2
+	} else if offset+uint32(cameraCount)-1 > totalHosts {
+		// Place cleanly near the top of the subnet, leaving room for all cameraCount cameras
+		if totalHosts > uint32(cameraCount)+10 {
+			offset = totalHosts - uint32(cameraCount) - 4
+		} else {
+			offset = 2
+		}
+	}
+
+	val := baseVal + offset
+	return net.IPv4(byte(val>>24), byte(val>>16), byte(val>>8), byte(val)).String()
 }
 
 // InstallSystemdService writes /etc/systemd/system/camerasplit.service, reloads systemd,

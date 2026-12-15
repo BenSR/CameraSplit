@@ -79,8 +79,8 @@
     <!-- TAB 2: DVR & AUTO-DISCOVER -->
     <section id="tab-discover" class="tab-panel">
       <div class="card">
-        <h2>Hikvision DS-7216HUHI-K2 Connection</h2>
-        <p class="muted">Enter your DVR IP and credentials to auto-discover all 16 BNC channels, names, resolutions, framerates, and check for H.265 compatibility issues.</p>
+        <h2>Hikvision DVR / NVR Connection</h2>
+        <p class="muted">Enter your DVR/NVR IP and credentials to auto-discover all connected BNC and IP channels, names, resolutions, framerates, and check for H.265 compatibility issues.</p>
         <div class="form-grid">
           <label>DVR IP / Hostname
             <input type="text" id="dvr-host" placeholder="192.168.1.64" />
@@ -140,9 +140,10 @@
         <div class="panel-header">
           <div>
             <h2>Channel Mapping &amp; Ports</h2>
-            <p class="muted">Keep MAC addresses stable once adopted in UniFi Protect — Protect identifies each camera by its MAC.</p>
+            <p class="muted">Add or remove any number of camera channels. Keep MAC addresses stable once adopted in UniFi Protect — Protect identifies each camera by its MAC.</p>
           </div>
           <div class="actions">
+            <button class="btn btn-secondary" id="btn-add-channel">+ Add Channel</button>
             <button class="btn btn-primary" id="btn-save-channels">Save Changes &amp; Hot-Reload</button>
           </div>
         </div>
@@ -160,6 +161,7 @@
                 <th>Main RTSP Path</th>
                 <th>Resolution</th>
                 <th>Codec</th>
+                <th></th>
               </tr>
             </thead>
             <tbody id="channels-tbody"></tbody>
@@ -177,8 +179,8 @@
           <div class="form-grid" style="margin-top:12px;">
             <label>Network Mode
               <select id="net-mode">
-                <option value="multiport">Multi-Port (Single IP, Ports 8001–8016)</option>
-                <option value="macvlan">Native Linux MacVLAN (16 Real MACs &amp; Dedicated LAN IPs — Recommended)</option>
+                <option value="multiport">Multi-Port (Single IP, Sequential Ports per Camera)</option>
+                <option value="macvlan">Native Linux MacVLAN (Dedicated MAC &amp; LAN IP per Camera — Recommended)</option>
                 <option value="static_ips">Static Pre-Configured IPs</option>
               </select>
             </label>
@@ -256,10 +258,10 @@
         <div class="card">
           <h2>UniFi Protect Adoption Checklist</h2>
           <ol class="guide-list">
-            <li><strong>Set DS-7216HUHI-K2 channels to H.264</strong>: On the DVR web UI go to <em>Configuration &rarr; Video/Audio &rarr; Video</em> and set Video Encoding to <code>H.264</code> (disable <code>H.264+</code>/<code>H.265+</code>). UniFi Protect third-party ONVIF requires H.264.</li>
+            <li><strong>Set DVR/NVR channels to H.264</strong>: On the Hikvision web UI go to <em>Configuration &rarr; Video/Audio &rarr; Video</em> and set Video Encoding to <code>H.264</code> (disable <code>H.264+</code>/<code>H.265+</code>). UniFi Protect third-party ONVIF requires H.264.</li>
             <li><strong>Enable Third-Party Discovery in UniFi Protect</strong>: Go to <em>UniFi Protect &rarr; Settings &rarr; System &rarr; Discover Third-Party Cameras</em>.</li>
-            <li><strong>Auto-Discovery (MacVLAN Mode)</strong>: All 16 channels appear automatically in UniFi Devices as separate cameras with unique MACs &amp; IPs. Click <em>Adopt</em> and enter your DVR/ONVIF username &amp; password.</li>
-            <li><strong>Manual Adoption (Multi-Port Mode)</strong>: Click <em>Advanced Adoption</em> in UniFi Protect and add each camera as <code>&lt;host-ip&gt;:8001</code> through <code>&lt;host-ip&gt;:8016</code>.</li>
+            <li><strong>Auto-Discovery (MacVLAN Mode)</strong>: Every enabled channel appears automatically in UniFi Devices as a separate camera with its own unique MAC &amp; IP. Click <em>Adopt</em> and enter your DVR/ONVIF username &amp; password.</li>
+            <li><strong>Manual Adoption (Multi-Port Mode)</strong>: Click <em>Advanced Adoption</em> in UniFi Protect and add each camera using the <code>IP:Port</code> shown on its card in the Cameras Matrix tab.</li>
           </ol>
 
           <h3 style="margin-top:18px;">Native Linux MacVLAN Setup Script</h3>

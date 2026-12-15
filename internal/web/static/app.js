@@ -189,13 +189,19 @@ function populateForms() {
   document.getElementById("dvrport-webproxy").value = dp.web_proxy_listen || "";
   document.getElementById("dvrport-sdkproxy").value = dp.sdk_proxy_listen || "";
 
+  renderChannelsTable();
+}
+
+function renderChannelsTable() {
+  const c = currentConfig;
+  if (!c) return;
   const tbody = document.getElementById("channels-tbody");
   tbody.innerHTML = (c.channels || []).map((ch, idx) => `
     <tr data-idx="${idx}">
       <td><input type="checkbox" class="ch-enabled" ${ch.enabled ? "checked" : ""} /></td>
-      <td><strong>${ch.id}</strong></td>
+      <td><input type="number" class="ch-id" value="${ch.id}" min="1" max="256" style="width:64px;" /></td>
       <td><input type="text" class="ch-name" value="${escapeAttr(ch.name)}" /></td>
-      <td><input type="text" class="ch-mac" value="${escapeAttr(ch.mac)}" /></td>
+      <td><input type="text" class="ch-mac" value="${escapeAttr(ch.mac || "")}" placeholder="auto" /></td>
       <td><input type="text" class="ch-bind-ip" value="${escapeAttr(ch.bind_ip || "")}" placeholder="auto" /></td>
       <td><input type="number" class="ch-onvif-port" value="${ch.onvif_port}" /></td>
       <td><input type="number" class="ch-rtsp-port" value="${ch.rtsp_port}" /></td>
@@ -207,8 +213,50 @@ function populateForms() {
           <option value="H265" ${ch.main_stream.codec === "H265" ? "selected" : ""}>H265</option>
         </select>
       </td>
+      <td><button class="btn btn-secondary btn-sm" onclick="removeChannelRow(${idx})">Remove</button></td>
     </tr>
   `).join("");
+}
+
+window.removeChannelRow = function(idx) {
+  if (!currentConfig || !currentConfig.channels || currentConfig.channels.length <= 1) {
+    showToast("At least one channel is required.", true);
+    return;
+  }
+  currentConfig = collectConfigFromForms();
+  currentConfig.channels.splice(idx, 1);
+  renderChannelsTable();
+  showToast("Channel removed — click Save Changes & Hot-Reload to apply.");
+};
+
+function addChannelRow() {
+  if (!currentConfig) return;
+  currentConfig = collectConfigFromForms();
+  const maxID = currentConfig.channels.reduce((m, ch) => Math.max(m, ch.id || 0), 0);
+  const nextID = maxID + 1;
+  const isMultiPort = currentConfig.network.mode === "multiport";
+  currentConfig.channels.push({
+    id: nextID,
+    enabled: true,
+    name: `Camera ${String(nextID).padStart(2, "0")}`,
+    mac: "",
+    uuid: "",
+    bind_ip: "",
+    onvif_port: isMultiPort ? 8000 + nextID : 8000,
+    rtsp_port: isMultiPort ? 8554 + nextID : 8554,
+    main_stream: {
+      rtsp_path: `/Streaming/Channels/${nextID}01`,
+      snapshot_path: `/ISAPI/Streaming/channels/${nextID}01/picture`,
+      width: 1920, height: 1080, fps: 15, bitrate: 4096, quality: 4, codec: "H264", audio: false,
+    },
+    sub_stream: {
+      rtsp_path: `/Streaming/Channels/${nextID}02`,
+      snapshot_path: `/ISAPI/Streaming/channels/${nextID}02/picture`,
+      width: 704, height: 576, fps: 15, bitrate: 512, quality: 1, codec: "H264", audio: false,
+    },
+  });
+  renderChannelsTable();
+  showToast(`Added Channel ${nextID} — click Save Changes & Hot-Reload to apply.`);
 }
 
 function collectConfigFromForms() {
@@ -247,6 +295,7 @@ function collectConfigFromForms() {
     const idx = parseInt(tr.dataset.idx, 10);
     const ch = cfg.channels[idx];
     if (!ch) return;
+    ch.id = parseInt(tr.querySelector(".ch-id").value, 10) || ch.id;
     ch.enabled = tr.querySelector(".ch-enabled").checked;
     ch.name = tr.querySelector(".ch-name").value.trim();
     ch.mac = tr.querySelector(".ch-mac").value.trim();
@@ -412,6 +461,7 @@ document.getElementById("btn-refresh-thumbs").addEventListener("click", () => { 
 document.getElementById("btn-discover").addEventListener("click", runDiscover);
 document.getElementById("btn-apply-discover").addEventListener("click", applyDiscovery);
 document.getElementById("btn-save-dvr").addEventListener("click", saveConfig);
+document.getElementById("btn-add-channel").addEventListener("click", addChannelRow);
 document.getElementById("btn-save-channels").addEventListener("click", saveConfig);
 document.getElementById("btn-save-network").addEventListener("click", saveConfig);
 document.getElementById("diag-close").addEventListener("click", () => document.getElementById("diag-modal").classList.add("hidden"));

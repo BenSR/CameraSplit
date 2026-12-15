@@ -179,11 +179,11 @@ func (w *Wizard) Run(ctx context.Context) (*config.Config, error) {
 	}
 
 	if cfg == nil {
-		modelChoice, err := w.selectMenu("Which Hikvision DVR / NVR are you splitting?", []string{
-			"Hikvision DS-7216HUHI-K2 (16-Channel)  [Recommended]",
+		modelChoice, err := w.selectMenu("Which Hikvision DVR / NVR are you splitting? (Auto-discovery in Step 2 adjusts to exact channels found)", []string{
+			"Hikvision DS-7216HUHI-K2 (starts with 16 channels; supports up to 32 hybrid)",
 			"Hikvision DS-7208HUHI-K2 (8-Channel)",
 			"Hikvision DS-7204HUHI-K2 (4-Channel)",
-			"Other Hikvision DVR / NVR (custom channel count)",
+			"Other Hikvision DVR / NVR (choose custom channel count 1-256)",
 		}, 1)
 		if err != nil {
 			return nil, err
@@ -198,11 +198,11 @@ func (w *Wizard) Run(ctx context.Context) (*config.Config, error) {
 			model = "DS-7204HUHI-K2"
 			chCount = 4
 		case 4:
-			model, err = w.promptString("DVR model name", "DS-7216HUHI-K2", false)
+			model, err = w.promptString("DVR / NVR model name", "DS-7216HUHI-K2", false)
 			if err != nil {
 				return nil, err
 			}
-			chCount, err = w.promptInt("Number of channels (1-64)", 16, 1, 64)
+			chCount, err = w.promptInt(fmt.Sprintf("Number of camera channels (1-%d)", config.MaxChannels), 16, 1, config.MaxChannels)
 			if err != nil {
 				return nil, err
 			}
@@ -406,7 +406,7 @@ func (w *Wizard) interactiveChannelEditor(cfg *config.Config) error {
 			fmt.Fprintf(w.opts.Out, "  %s CH %02d  %-20s (%dx%d %s)\n",
 				mark, ch.ID, ch.Name, ch.MainStream.Width, ch.MainStream.Height, ch.MainStream.Codec)
 		}
-		fmt.Fprintln(w.opts.Out, w.dim("\nCommands: toggle numbers (e.g. '1,3,5' or '9-16'), 'all', 'none', 'rename <ch> <Name>', or 'done'"))
+		fmt.Fprintln(w.opts.Out, w.dim("\nCommands: toggle numbers (e.g. '1,3,5' or '9-16'), 'all', 'none', 'add [N]', 'remove <ids>', 'rename <ch> <Name>', or 'done'"))
 		cmd, err := w.promptString("Channel editor", "done", true)
 		if err != nil {
 			return err
@@ -434,6 +434,49 @@ func (w *Wizard) interactiveChannelEditor(cfg *config.Config) error {
 			for i := range cfg.Channels {
 				cfg.Channels[i].Enabled = false
 			}
+		case low == "add" || strings.HasPrefix(low, "add "):
+			count := 1
+			if strings.HasPrefix(low, "add ") {
+				if n, err := strconv.Atoi(strings.TrimSpace(cmd[4:])); err == nil && n > 0 {
+					count = n
+				}
+			}
+			maxID := 0
+			for _, ch := range cfg.Channels {
+				if ch.ID > maxID {
+					maxID = ch.ID
+				}
+			}
+			added := 0
+			for k := 0; k < count && maxID+1 <= config.MaxChannels; k++ {
+				maxID++
+				cfg.Channels = append(cfg.Channels, config.DefaultHikvisionChannel(maxID, cfg.Network.Mode))
+				added++
+			}
+			fmt.Fprintf(w.opts.Out, "%s Added %d channel(s) (total: %d).\n", w.green("✓"), added, len(cfg.Channels))
+		case strings.HasPrefix(low, "remove ") || strings.HasPrefix(low, "rm "):
+			arg := strings.TrimSpace(cmd[strings.IndexByte(cmd, ' ')+1:])
+			ids := parseChannelList(arg)
+			if len(ids) == 0 {
+				fmt.Fprintln(w.opts.Out, w.yellow("Usage: remove <channel numbers, e.g. 9-16>"))
+				continue
+			}
+			drop := make(map[int]bool, len(ids))
+			for _, id := range ids {
+				drop[id] = true
+			}
+			var kept []config.ChannelConfig
+			for _, ch := range cfg.Channels {
+				if !drop[ch.ID] {
+					kept = append(kept, ch)
+				}
+			}
+			if len(kept) == 0 {
+				fmt.Fprintln(w.opts.Out, w.yellow("Cannot remove all channels; at least one channel is required."))
+				continue
+			}
+			cfg.Channels = kept
+			fmt.Fprintf(w.opts.Out, "%s Removed selected channel(s) (remaining: %d).\n", w.green("✓"), len(cfg.Channels))
 		case strings.HasPrefix(low, "rename "):
 			parts := strings.SplitN(strings.TrimSpace(cmd[7:]), " ", 2)
 			if len(parts) != 2 {
@@ -459,7 +502,7 @@ func (w *Wizard) interactiveChannelEditor(cfg *config.Config) error {
 		default:
 			ids := parseChannelList(cmd)
 			if len(ids) == 0 {
-				fmt.Fprintln(w.opts.Out, w.yellow("Unrecognized command. Enter channel numbers (e.g. 1-4), 'rename 1 Gate', or 'done'."))
+				fmt.Fprintln(w.opts.Out, w.yellow("Unrecognized command. Enter channel numbers (e.g. 1-4), 'add 4', 'remove 9-16', 'rename 1 Gate', or 'done'."))
 				continue
 			}
 			for _, id := range ids {
@@ -512,7 +555,7 @@ func (w *Wizard) configureNetworking(cfg *config.Config) error {
 
 	modeChoice, err := w.selectMenu("Choose how virtual cameras appear on your UDM / UniFi Protect uplink:", []string{
 		"Native Linux MacVLAN — Dedicated LAN IP + real MAC per camera  [Recommended for UniFi Auto-Discovery]",
-		"Multi-Port Mode — Single host IP, ports 8001-8016 (zero host NIC changes; manual Advanced Adoption)",
+		"Multi-Port Mode — Single host IP, sequential ports per camera (zero host NIC changes; manual Advanced Adoption)",
 		"Static Pre-Configured IPs — You manage host interfaces/IPs yourself",
 	}, defaultMode)
 	if err != nil {
@@ -565,7 +608,7 @@ func (w *Wizard) configureNetworking(cfg *config.Config) error {
 
 		defStart := cfg.Network.MacVLAN.IPStart
 		if defStart == "" {
-			defStart = network.SuggestMacVLANStartIP(subnet)
+			defStart = network.SuggestMacVLANStartIP(subnet, len(cfg.Channels))
 		}
 		for {
 			ipStart, err := w.promptIPv4(fmt.Sprintf("First camera IP (Channel 1; picks %d sequential IPs outside DHCP)", len(cfg.Channels)), defStart)
@@ -641,7 +684,7 @@ func (w *Wizard) configureNetworking(cfg *config.Config) error {
 
 	case 3:
 		cfg.Network.Mode = config.NetworkModeStaticIPs
-		defStart := network.SuggestMacVLANStartIP("192.168.1.0/24")
+		defStart := network.SuggestMacVLANStartIP("192.168.1.0/24", len(cfg.Channels))
 		ipStart, err := w.promptIPv4("First static IP (Channel 1; increments per channel)", defStart)
 		if err != nil {
 			return err
@@ -1130,14 +1173,14 @@ func parseChannelList(input string) []int {
 		if dash := strings.IndexByte(part, '-'); dash > 0 {
 			a, err1 := strconv.Atoi(strings.TrimSpace(part[:dash]))
 			b, err2 := strconv.Atoi(strings.TrimSpace(part[dash+1:]))
-			if err1 == nil && err2 == nil && a >= 1 && b >= a && b <= 64 {
+			if err1 == nil && err2 == nil && a >= 1 && b >= a && b <= config.MaxChannels {
 				for i := a; i <= b; i++ {
 					ids = append(ids, i)
 				}
 			}
 			continue
 		}
-		if n, err := strconv.Atoi(part); err == nil && n >= 1 && n <= 64 {
+		if n, err := strconv.Atoi(part); err == nil && n >= 1 && n <= config.MaxChannels {
 			ids = append(ids, n)
 		}
 	}
