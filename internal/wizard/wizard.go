@@ -43,6 +43,7 @@ type Options struct {
 	DiscoverFn         func(ctx context.Context, host string, httpPort, rtspPort int, user, pass string) (*hikvision.DiscoveryResult, error)
 	SetupDVRPortFn     func(cfg *config.Config) error
 	BootstrapDVRDHCPFn func(ctx context.Context, cfg *config.Config) (leased bool, clientMAC string, err error)
+	StartDVRWebProxyFn func(cfg *config.Config) (stop func(), err error)
 	ProbeDVRFn         func(ctx context.Context, host string, httpPort int) error
 	SetupNetFn         func(cfg *config.Config) error
 	InstallSvcFn       func(binaryPath, configPath string, withNetSetup bool) error
@@ -51,13 +52,14 @@ type Options struct {
 
 // Wizard drives an interactive, menu-based configuration & installation flow.
 type Wizard struct {
-	opts            Options
-	reader          *bufio.Reader
-	color           bool
-	sshIface        string
-	sshIP           string
-	dedicatedCamNIC string
-	dvrUnreachable  bool
+	opts             Options
+	reader           *bufio.Reader
+	color            bool
+	sshIface         string
+	sshIP            string
+	dedicatedCamNIC  string
+	dvrUnreachable   bool
+	stopTempWebProxy func()
 }
 
 // New creates an interactive setup Wizard with sensible defaults for real terminal usage.
@@ -114,6 +116,9 @@ func New(opts Options) *Wizard {
 		opts.BootstrapDVRDHCPFn = func(ctx context.Context, cfg *config.Config) (bool, string, error) {
 			return bootstrapDVRDHCP(ctx, cfg, out)
 		}
+	}
+	if opts.StartDVRWebProxyFn == nil {
+		opts.StartDVRWebProxyFn = startWizardDVRWebProxy
 	}
 	if opts.ProbeDVRFn == nil {
 		opts.ProbeDVRFn = probeDVRTCP
@@ -182,6 +187,7 @@ func (w *Wizard) section(step int, title string) {
 
 // Run executes the complete 7-step SSH-safe guided setup wizard and returns the resulting saved Config.
 func (w *Wizard) Run(ctx context.Context) (*config.Config, error) {
+	defer w.closeTempWebProxy()
 	w.banner()
 
 	var cfg *config.Config
@@ -255,6 +261,8 @@ func (w *Wizard) Run(ctx context.Context) (*config.Config, error) {
 		if err := w.configurePreSetupDVRPort(ctx, cfg); err != nil {
 			return nil, err
 		}
+	} else if cfg.Network.DVRPort.Enabled && cfg.Network.DVRPort.WebProxyListen != "" {
+		w.ensureTempWebProxy(cfg)
 	}
 
 	// Step 3: DVR Connection & Live ISAPI Discovery
@@ -732,6 +740,10 @@ func (w *Wizard) configurePreSetupDVRPort(ctx context.Context, cfg *config.Confi
 					w.yellow("!"))
 				w.dvrUnreachable = true
 			}
+		}
+
+		if !w.dvrUnreachable && cfg.Network.DVRPort.WebProxyListen != "" {
+			w.ensureTempWebProxy(cfg)
 		}
 		return nil
 	}
@@ -1250,6 +1262,8 @@ func (w *Wizard) offerSystemApply(cfg *config.Config) {
 				fmt.Fprintf(w.opts.Out, "%s Native Linux interfaces & routes configured (Management DHCP / SSH preserved).\n", w.green("✓"))
 			}
 		}
+		// Release the temporary Step 2 DVR admin web proxy so camerasplit.service can bind cleanly.
+		w.closeTempWebProxy()
 		if err := w.opts.InstallSvcFn(w.opts.BinaryPath, w.opts.ConfigPath, cfg.NeedsNetworkSetup()); err != nil {
 			fmt.Fprintf(w.opts.Out, "%s systemd install failed: %v\n", w.red("✗"), err)
 		} else {
@@ -1635,4 +1649,58 @@ func bootstrapDVRDHCP(ctx context.Context, cfg *config.Config, out io.Writer) (b
 			}
 		}
 	}
+}
+
+func (w *Wizard) ensureTempWebProxy(cfg *config.Config) {
+	w.closeTempWebProxy()
+	dp := cfg.Network.DVRPort
+	if !dp.Enabled || strings.TrimSpace(dp.WebProxyListen) == "" {
+		return
+	}
+	hostIP := w.sshIP
+	if hostIP == "" {
+		hostIP = w.opts.PrimaryIP()
+	}
+	proxyURL := fmt.Sprintf("http://%s%s", hostIP, dp.WebProxyListen)
+
+	stopFn, err := w.opts.StartDVRWebProxyFn(cfg)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "address already in use") {
+			fmt.Fprintf(w.opts.Out, "  %s DVR Admin Web UI Proxy is already live at %s -> http://%s:%d\n",
+				w.green("✓"), w.cyan(proxyURL), cfg.DVR.Host, cfg.DVR.HTTPPort)
+			return
+		}
+		fmt.Fprintf(w.opts.Out, "  %s Could not start temporary DVR web proxy on %s: %v\n",
+			w.yellow("!"), dp.WebProxyListen, err)
+		return
+	}
+	w.stopTempWebProxy = stopFn
+	fmt.Fprintf(w.opts.Out, "  %s DVR Admin Web UI Proxy is LIVE right now: %s -> http://%s:%d\n",
+		w.green("✓"), w.cyan(proxyURL), cfg.DVR.Host, cfg.DVR.HTTPPort)
+	fmt.Fprintln(w.opts.Out, "    Open it in your browser now to verify your DVR password (or check H.264 settings) before Step 3!")
+}
+
+func (w *Wizard) closeTempWebProxy() {
+	if w.stopTempWebProxy != nil {
+		fn := w.stopTempWebProxy
+		w.stopTempWebProxy = nil
+		fn()
+	}
+}
+
+func startWizardDVRWebProxy(cfg *config.Config) (func(), error) {
+	dp := cfg.Network.DVRPort
+	quietLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	wp, err := dvrport.NewWebProxy(dp.WebProxyListen, cfg.DVR.Host, cfg.DVR.HTTPPort, quietLogger)
+	if err != nil {
+		return nil, err
+	}
+	if err := wp.Start(); err != nil {
+		return nil, err
+	}
+	return func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = wp.Stop(stopCtx)
+	}, nil
 }

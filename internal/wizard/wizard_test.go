@@ -290,6 +290,12 @@ func TestWizardDualNICDVRProxyPortPreSetupAndStagedCutover(t *testing.T) {
 			order = append(order, "dvr_dhcp_lease")
 			return true, "4c:bd:8f:ae:4f:a3", nil
 		},
+		StartDVRWebProxyFn: func(cfg *config.Config) (func(), error) {
+			order = append(order, "dvr_web_proxy_up")
+			return func() {
+				order = append(order, "dvr_web_proxy_stop")
+			}, nil
+		},
 		ProbeDVRFn: probeOK,
 		DiscoverFn: func(ctx context.Context, host string, httpPort, rtspPort int, user, pass string) (*hikvision.DiscoveryResult, error) {
 			order = append(order, "discover")
@@ -334,9 +340,10 @@ func TestWizardDualNICDVRProxyPortPreSetupAndStagedCutover(t *testing.T) {
 		t.Fatalf("Dual-NIC Wizard.Run failed: %v\nOutput:\n%s", err, out.String())
 	}
 
-	// Verify exact SSH-safe execution sequence: DVR port UP -> DHCP lease -> live discovery -> staged cutover.
-	if strings.Join(order, "->") != "dvr_port_up->dvr_dhcp_lease->discover->stage_svc" {
-		t.Fatalf("unexpected operation sequence: got %v, want [dvr_port_up dvr_dhcp_lease discover stage_svc]", order)
+	// Verify exact SSH-safe execution sequence: DVR port UP -> DHCP lease -> live web proxy -> discovery -> staged cutover -> proxy stop.
+	wantOrder := "dvr_port_up->dvr_dhcp_lease->dvr_web_proxy_up->discover->stage_svc->dvr_web_proxy_stop"
+	if strings.Join(order, "->") != wantOrder {
+		t.Fatalf("unexpected operation sequence: got %v, want %s", strings.Join(order, "->"), wantOrder)
 	}
 	if netCalled || installCalled || !stageCalled {
 		t.Fatalf("staged cutover violated: netCalled=%v installCalled=%v stageCalled=%v", netCalled, installCalled, stageCalled)
