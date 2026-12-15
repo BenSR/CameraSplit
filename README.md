@@ -50,27 +50,40 @@ UniFi Protect's third-party ONVIF support only adopts **one camera (1 HQ + 1 LQ 
 
 ## Quick Start (Bare-Metal x86_64 Linux)
 
-### 1. Download Prebuilt Binary (No Go Toolchain Needed)
+### 1. One-Line Installer + Guided Interactive Setup (**Recommended**)
 
-Grab the latest release tarball directly on your x86_64 Linux box (DietPi / Ubuntu / Debian):
+SSH into your Linux x86_64 box (DietPi / Ubuntu / Debian) and run:
 
 ```bash
-curl -fL "https://github.com/BenSR/CameraSplit/releases/latest/download/camerasplit-linux-amd64" -o camerasplit
-chmod +x camerasplit
+curl -fsSL https://raw.githubusercontent.com/BenSR/CameraSplit/main/scripts/get-camerasplit.sh | sudo bash
 ```
 
-Or download the full release bundle (includes `bin/camerasplit`, `scripts/install.sh`, and example configs) from [GitHub Releases](https://github.com/BenSR/CameraSplit/releases).
+This automatically:
+1. Downloads the latest verified static Linux binary from [GitHub Releases](https://github.com/BenSR/CameraSplit/releases) into `/usr/local/bin/camerasplit`.
+2. Launches the menu-driven **`camerasplit setup`** wizard — auto-detecting your Ethernet NIC, subnet, and gateway, discovering all 16 channels from your DS-7216HUHI-K2, and letting you choose options from numbered menus instead of typing flags.
+3. Configures native Linux MacVLAN interfaces (if chosen) and installs/starts `camerasplit.service` via `systemd`.
 
-<details>
-<summary>Or build from source</summary>
+You can re-run the menu wizard anytime to change settings (preserving already-adopted camera MACs & UUIDs):
 
 ```bash
+sudo camerasplit setup
+```
+
+<details>
+<summary>Or download / build manually</summary>
+
+```bash
+# Prebuilt binary:
+curl -fL "https://github.com/BenSR/CameraSplit/releases/latest/download/camerasplit-linux-amd64" -o camerasplit
+chmod +x camerasplit
+sudo install -m 0755 camerasplit /usr/local/bin/camerasplit
+sudo camerasplit setup
+
+# Or build from source:
 git clone https://github.com/BenSR/CameraSplit.git
 cd CameraSplit
 make build
 ```
-
-The standalone binary is produced at `./bin/camerasplit` (~7.6 MB, zero runtime dependencies, embedded Web UI).
 
 </details>
 

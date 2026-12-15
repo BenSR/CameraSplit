@@ -87,22 +87,21 @@ jobs:
 
           Native bare-metal Linux static binaries (no Docker required).
 
-          ### Quick Install on Your Linux x86_64 Box (DietPi / Ubuntu / Debian)
+          ### One-Line Bare-Metal Install (DietPi / Ubuntu / Debian x86_64)
+          Downloads the verified binary, launches the interactive menu-driven setup wizard (`camerasplit setup`), configures Linux MacVLAN (optional), and starts `systemd`:
+          ```bash
+          curl -fsSL https://raw.githubusercontent.com/__REPO__/main/scripts/get-camerasplit.sh | sudo bash
+          ```
+
+          Or install manually from the release bundle:
           ```bash
           curl -fL "https://github.com/__REPO__/releases/download/__TAG__/camerasplit___VERSION___linux_amd64.tar.gz" -o camerasplit.tar.gz
           tar -xzf camerasplit.tar.gz
           cd camerasplit___VERSION___linux_amd64
-
-          # Auto-discover your 16 DS-7216HUHI-K2 channels and generate config (MacVLAN mode):
-          ./bin/camerasplit init \
-            --dvr-host <DVR_IP> --dvr-user admin --dvr-pass '<DVR_PASS>' --discover \
-            --mode macvlan --iface eno1 --subnet 192.168.1.0/24 --gateway 192.168.1.1 --ip-start 192.168.1.201 \
-            --out camerasplit.yaml
-
-          # Install and enable native systemd service:
-          sudo ./scripts/install.sh ./camerasplit.yaml
-          sudo systemctl start camerasplit
+          sudo ./scripts/install.sh
           ```
+
+          Re-run the interactive menu wizard anytime with `sudo camerasplit setup`.
 
           ### Included Assets
           - `camerasplit-linux-amd64` — Standalone static Linux x86_64 binary (embedded Web UI included)

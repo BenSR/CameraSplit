@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# CameraSplit Bare-Metal Linux Installer (x86_64)
-# Builds/installs the native Go binary to /usr/local/bin/camerasplit,
-# installs config to /etc/camerasplit/camerasplit.yaml, and registers systemd service.
+# CameraSplit Local Tarball / Source Installer (Bare-Metal Linux x86_64)
+# Installs the native Go binary to /usr/local/bin/camerasplit and either installs
+# a supplied config file or launches the interactive `camerasplit setup` wizard.
 
 BIN_DEST="/usr/local/bin/camerasplit"
 CFG_DIR="/etc/camerasplit"
@@ -32,6 +32,13 @@ else
 fi
 
 mkdir -p "${CFG_DIR}"
+
+# If user didn't pass an existing config file and none exists yet, launch the guided interactive wizard.
+if [[ -z "${SRC_CFG}" && ! -f "${CFG_FILE}" && -r /dev/tty ]]; then
+  echo "Launching interactive CameraSplit setup wizard..."
+  exec "${BIN_DEST}" setup --config "${CFG_FILE}" </dev/tty
+fi
+
 if [[ -n "${SRC_CFG}" && -f "${SRC_CFG}" ]]; then
   echo "Installing config ${SRC_CFG} -> ${CFG_FILE}"
   install -m 0600 "${SRC_CFG}" "${CFG_FILE}"
@@ -54,6 +61,6 @@ systemctl enable camerasplit.service
 
 echo ""
 echo "Installation complete!"
-echo "  1. Edit ${CFG_FILE} (or open http://<this-host>:8090 after starting)"
-echo "  2. Start service:  sudo systemctl restart camerasplit"
-echo "  3. View logs:      sudo journalctl -u camerasplit -f"
+echo "  1. Reconfigure anytime : sudo camerasplit setup"
+echo "  2. Start service       : sudo systemctl restart camerasplit"
+echo "  3. View logs           : sudo journalctl -u camerasplit -f"

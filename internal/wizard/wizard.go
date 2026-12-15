@@ -1,0 +1,1036 @@
+package wizard
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/term"
+
+	"github.com/BenSR/CameraSplit/internal/config"
+	"github.com/BenSR/CameraSplit/internal/hikvision"
+	"github.com/BenSR/CameraSplit/internal/network"
+)
+
+// ErrCancelled is returned when the user chooses to abort the setup wizard.
+var ErrCancelled = errors.New("setup cancelled by user")
+
+// Options configures I/O and system hooks for the interactive setup wizard (injectable for tests).
+type Options struct {
+	ConfigPath   string
+	BinaryPath   string
+	In           io.Reader
+	Out          io.Writer
+	IsTTY        bool
+	IsRoot       bool
+	NoColor      bool
+	ListIfaces   func() []map[string]string
+	DefaultIface func() string
+	DefaultGW    func() string
+	PrimaryIP    func() string
+	DiscoverFn   func(ctx context.Context, host string, httpPort, rtspPort int, user, pass string) (*hikvision.DiscoveryResult, error)
+	SetupNetFn   func(cfg *config.Config) error
+	InstallSvcFn func(binaryPath, configPath string, withMacVLAN bool) error
+}
+
+// Wizard drives an interactive, menu-based configuration & installation flow.
+type Wizard struct {
+	opts   Options
+	reader *bufio.Reader
+	color  bool
+}
+
+// New creates an interactive setup Wizard with sensible defaults for real terminal usage.
+func New(opts Options) *Wizard {
+	if opts.In == nil {
+		opts.In = os.Stdin
+	}
+	if opts.Out == nil {
+		opts.Out = os.Stdout
+	}
+	if f, ok := opts.In.(*os.File); ok && !opts.IsTTY {
+		opts.IsTTY = term.IsTerminal(int(f.Fd()))
+	}
+	if opts.BinaryPath == "" {
+		if exe, err := os.Executable(); err == nil && exe != "" {
+			opts.BinaryPath = exe
+		} else {
+			opts.BinaryPath = "/usr/local/bin/camerasplit"
+		}
+	}
+	if opts.ConfigPath == "" {
+		if opts.IsRoot {
+			opts.ConfigPath = "/etc/camerasplit/camerasplit.yaml"
+		} else {
+			opts.ConfigPath = "camerasplit.yaml"
+		}
+	}
+	if opts.ListIfaces == nil {
+		opts.ListIfaces = network.ListHostInterfaces
+	}
+	if opts.DefaultIface == nil {
+		opts.DefaultIface = network.DetectDefaultInterface
+	}
+	if opts.DefaultGW == nil {
+		opts.DefaultGW = network.DetectDefaultGateway
+	}
+	if opts.PrimaryIP == nil {
+		opts.PrimaryIP = config.DetectPrimaryIP
+	}
+	if opts.DiscoverFn == nil {
+		opts.DiscoverFn = func(ctx context.Context, host string, httpPort, rtspPort int, user, pass string) (*hikvision.DiscoveryResult, error) {
+			client := hikvision.NewClient(host, httpPort, rtspPort, user, pass, 10*time.Second)
+			return client.Discover(ctx)
+		}
+	}
+	if opts.SetupNetFn == nil {
+		opts.SetupNetFn = network.ApplySetup
+	}
+	if opts.InstallSvcFn == nil {
+		opts.InstallSvcFn = network.InstallSystemdService
+	}
+
+	useColor := !opts.NoColor && os.Getenv("NO_COLOR") == ""
+	if f, ok := opts.Out.(*os.File); ok {
+		useColor = useColor && term.IsTerminal(int(f.Fd()))
+	} else {
+		useColor = false
+	}
+
+	return &Wizard{
+		opts:   opts,
+		reader: bufio.NewReader(opts.In),
+		color:  useColor,
+	}
+}
+
+func (w *Wizard) style(code, s string) string {
+	if !w.color {
+		return s
+	}
+	return "\033[" + code + "m" + s + "\033[0m"
+}
+
+func (w *Wizard) bold(s string) string   { return w.style("1", s) }
+func (w *Wizard) cyan(s string) string   { return w.style("36", s) }
+func (w *Wizard) green(s string) string  { return w.style("32", s) }
+func (w *Wizard) yellow(s string) string { return w.style("33", s) }
+func (w *Wizard) red(s string) string    { return w.style("31", s) }
+func (w *Wizard) dim(s string) string    { return w.style("2", s) }
+
+func (w *Wizard) banner() {
+	fmt.Fprintln(w.opts.Out)
+	fmt.Fprintln(w.opts.Out, w.cyan("=================================================================="))
+	fmt.Fprintln(w.opts.Out, w.bold("  CameraSplit Interactive Setup — Hikvision DVR -> UniFi Protect"))
+	fmt.Fprintln(w.opts.Out, w.cyan("=================================================================="))
+	fmt.Fprintf(w.opts.Out, "  Config file : %s\n", w.opts.ConfigPath)
+	fmt.Fprintf(w.opts.Out, "  Tip         : Press %s to accept any [default] option.\n", w.bold("Enter"))
+	fmt.Fprintln(w.opts.Out)
+}
+
+func (w *Wizard) section(step int, title string) {
+	fmt.Fprintln(w.opts.Out)
+	fmt.Fprintf(w.opts.Out, "%s %s\n", w.cyan(fmt.Sprintf("[Step %d/6]", step)), w.bold(title))
+	fmt.Fprintln(w.opts.Out, w.dim("------------------------------------------------------------------"))
+}
+
+// Run executes the complete 6-step guided setup wizard and returns the resulting saved Config.
+func (w *Wizard) Run(ctx context.Context) (*config.Config, error) {
+	w.banner()
+
+	var cfg *config.Config
+	discoverOnly := false
+
+	// Step 1: Check for existing configuration
+	if existing, err := config.Load(w.opts.ConfigPath); err == nil {
+		w.section(1, "Existing Configuration Detected")
+		fmt.Fprintf(w.opts.Out, "Found existing config for %s (%s, %d channels, mode=%s).\n\n",
+			existing.DVR.Model, existing.DVR.Host, len(existing.Channels), existing.Network.Mode)
+		choice, err := w.selectMenu("What would you like to do?", []string{
+			"Edit existing configuration (keeps adopted MACs & UUIDs safe)",
+			"Re-run Hikvision DVR auto-discovery only & save",
+			"Start fresh with a new configuration",
+			"Cancel",
+		}, 1)
+		if err != nil {
+			return nil, err
+		}
+		switch choice {
+		case 1:
+			cfg = existing
+		case 2:
+			cfg = existing
+			discoverOnly = true
+		case 3:
+			cfg = nil
+		case 4:
+			return nil, ErrCancelled
+		}
+	} else {
+		w.section(1, "Select Your Hikvision DVR Model")
+	}
+
+	if cfg == nil {
+		modelChoice, err := w.selectMenu("Which Hikvision DVR / NVR are you splitting?", []string{
+			"Hikvision DS-7216HUHI-K2 (16-Channel)  [Recommended]",
+			"Hikvision DS-7208HUHI-K2 (8-Channel)",
+			"Hikvision DS-7204HUHI-K2 (4-Channel)",
+			"Other Hikvision DVR / NVR (custom channel count)",
+		}, 1)
+		if err != nil {
+			return nil, err
+		}
+		model := config.DefaultModel
+		chCount := 16
+		switch modelChoice {
+		case 2:
+			model = "DS-7208HUHI-K2"
+			chCount = 8
+		case 3:
+			model = "DS-7204HUHI-K2"
+			chCount = 4
+		case 4:
+			model, err = w.promptString("DVR model name", "DS-7216HUHI-K2", false)
+			if err != nil {
+				return nil, err
+			}
+			chCount, err = w.promptInt("Number of channels (1-64)", 16, 1, 64)
+			if err != nil {
+				return nil, err
+			}
+		}
+		cfg = config.DefaultDS7216Config("192.168.1.64", "admin", "", chCount)
+		cfg.DVR.Model = model
+	}
+
+	// Step 2: DVR Connection & Live ISAPI Discovery
+	w.section(2, "Hikvision DVR Connection & Auto-Discovery")
+	if err := w.configureDVR(ctx, cfg); err != nil {
+		return nil, err
+	}
+
+	if !discoverOnly {
+		// Step 3: Channels & Motion Bridge
+		w.section(3, "Channel Selection & Motion Events")
+		if err := w.configureChannels(cfg); err != nil {
+			return nil, err
+		}
+
+		// Step 4: Bare-Metal Linux Networking
+		w.section(4, "Bare-Metal Linux Networking Mode")
+		if err := w.configureNetworking(cfg); err != nil {
+			return nil, err
+		}
+
+		// Step 5: ONVIF Auth, RTSP Mode & Web Dashboard
+		w.section(5, "ONVIF Security, RTSP Proxy & Web Dashboard")
+		if err := w.configureServices(cfg); err != nil {
+			return nil, err
+		}
+	}
+
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("configuration validation failed: %w", err)
+	}
+
+	// Step 6: Review, Save, MacVLAN Setup & systemd Service
+	w.section(6, "Review & Apply")
+	w.printSummary(cfg)
+
+	saveOK, err := w.promptYesNo(fmt.Sprintf("Save configuration to %s?", w.opts.ConfigPath), true)
+	if err != nil {
+		return nil, err
+	}
+	if !saveOK {
+		return nil, ErrCancelled
+	}
+	if err := config.Save(w.opts.ConfigPath, cfg); err != nil {
+		return nil, err
+	}
+	fmt.Fprintf(w.opts.Out, "%s Saved configuration to %s (permissions 0600)\n", w.green("✓"), w.opts.ConfigPath)
+
+	w.offerSystemApply(cfg)
+	return cfg, nil
+}
+
+func (w *Wizard) configureDVR(ctx context.Context, cfg *config.Config) error {
+	for {
+		host, err := w.promptString("Hikvision DVR IP address or hostname", cfg.DVR.Host, false)
+		if err != nil {
+			return err
+		}
+		cfg.DVR.Host = host
+
+		httpPort, err := w.promptInt("DVR HTTP / ISAPI port", cfg.DVR.HTTPPort, 1, 65535)
+		if err != nil {
+			return err
+		}
+		cfg.DVR.HTTPPort = httpPort
+
+		rtspPort, err := w.promptInt("DVR RTSP port", cfg.DVR.RTSPPort, 1, 65535)
+		if err != nil {
+			return err
+		}
+		cfg.DVR.RTSPPort = rtspPort
+
+		user, err := w.promptString("DVR username", cfg.DVR.Username, false)
+		if err != nil {
+			return err
+		}
+		cfg.DVR.Username = user
+
+		pass, err := w.promptPassword("DVR password", cfg.DVR.Password != "")
+		if err != nil {
+			return err
+		}
+		if pass != "" {
+			cfg.DVR.Password = pass
+		}
+
+		doDiscover, err := w.promptYesNo("Connect to DVR now to auto-discover channels, names & check H.264/H.265?", true)
+		if err != nil {
+			return err
+		}
+		if !doDiscover {
+			return nil
+		}
+
+		fmt.Fprintf(w.opts.Out, "Querying Hikvision ISAPI at http://%s:%d ...\n", cfg.DVR.Host, cfg.DVR.HTTPPort)
+		discCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		res, discErr := w.opts.DiscoverFn(discCtx, cfg.DVR.Host, cfg.DVR.HTTPPort, cfg.DVR.RTSPPort, cfg.DVR.Username, cfg.DVR.Password)
+		cancel()
+
+		if discErr != nil {
+			fmt.Fprintf(w.opts.Out, "%s Auto-discovery failed: %v\n\n", w.yellow("!"), discErr)
+			next, err := w.selectMenu("How would you like to proceed?", []string{
+				"Re-enter DVR IP / credentials and retry",
+				"Continue offline using standard DS-7216HUHI-K2 channel defaults",
+				"Cancel setup",
+			}, 1)
+			if err != nil {
+				return err
+			}
+			switch next {
+			case 1:
+				continue
+			case 2:
+				return nil
+			default:
+				return ErrCancelled
+			}
+		}
+
+		fmt.Fprintf(w.opts.Out, "%s Connected to %s (FW %s) — discovered %d channels:\n\n",
+			w.green("✓"), res.Device.Model, res.Device.FirmwareVersion, len(res.Channels))
+
+		h265Count := 0
+		for _, ch := range res.Channels {
+			sig := w.green("SIGNAL")
+			if !ch.SignalPresent {
+				sig = w.dim("NO VID")
+			}
+			codecTag := w.green(ch.MainStream.Codec)
+			if len(ch.Warnings) > 0 {
+				h265Count++
+				codecTag = w.yellow(ch.MainStream.Codec + " (WARN: switch to H.264 on DVR)")
+			}
+			fmt.Fprintf(w.opts.Out, "  CH %02d  %-18s  [%s]  %dx%d@%dfps  %s\n",
+				ch.ID, truncate(ch.Name, 18), sig, ch.MainStream.Width, ch.MainStream.Height, ch.MainStream.FPS, codecTag)
+		}
+		if h265Count > 0 {
+			fmt.Fprintf(w.opts.Out, "\n%s %d channel(s) reported H.265/SmartCodec. UniFi Protect ONVIF requires H.264.\n",
+				w.yellow("Note:"), h265Count)
+			fmt.Fprintln(w.opts.Out, "  On your DS-7216HUHI-K2 web UI: Configuration -> Video/Audio -> Video -> Video Encoding: H.264.")
+		}
+		fmt.Fprintln(w.opts.Out)
+
+		hikvision.ApplyDiscovery(cfg, res)
+		return nil
+	}
+}
+
+func (w *Wizard) configureChannels(cfg *config.Config) error {
+	activeCount := 0
+	for _, ch := range cfg.Channels {
+		if ch.Enabled {
+			activeCount++
+		}
+	}
+
+	opts := []string{
+		fmt.Sprintf("Keep current selection (%d of %d channels enabled)  [Recommended]", activeCount, len(cfg.Channels)),
+		fmt.Sprintf("Enable ALL %d channels", len(cfg.Channels)),
+		"Pick / toggle / rename individual channels interactively",
+	}
+	choice, err := w.selectMenu("Which channels should CameraSplit expose to UniFi Protect?", opts, 1)
+	if err != nil {
+		return err
+	}
+
+	switch choice {
+	case 2:
+		for i := range cfg.Channels {
+			cfg.Channels[i].Enabled = true
+		}
+	case 3:
+		if err := w.interactiveChannelEditor(cfg); err != nil {
+			return err
+		}
+	}
+
+	motion, err := w.promptYesNo("Bridge Hikvision DVR motion detection (VMD) alerts to UniFi Protect?", cfg.DVR.MotionEvents)
+	if err != nil {
+		return err
+	}
+	cfg.DVR.MotionEvents = motion
+	return nil
+}
+
+func (w *Wizard) interactiveChannelEditor(cfg *config.Config) error {
+	for {
+		fmt.Fprintln(w.opts.Out)
+		for _, ch := range cfg.Channels {
+			mark := w.dim("[ ]")
+			if ch.Enabled {
+				mark = w.green("[x]")
+			}
+			fmt.Fprintf(w.opts.Out, "  %s CH %02d  %-20s (%dx%d %s)\n",
+				mark, ch.ID, ch.Name, ch.MainStream.Width, ch.MainStream.Height, ch.MainStream.Codec)
+		}
+		fmt.Fprintln(w.opts.Out, w.dim("\nCommands: toggle numbers (e.g. '1,3,5' or '9-16'), 'all', 'none', 'rename <ch> <Name>', or 'done'"))
+		cmd, err := w.promptString("Channel editor", "done", true)
+		if err != nil {
+			return err
+		}
+		cmd = strings.TrimSpace(cmd)
+		low := strings.ToLower(cmd)
+		switch {
+		case low == "" || low == "done" || low == "d" || low == "q":
+			enabled := 0
+			for _, ch := range cfg.Channels {
+				if ch.Enabled {
+					enabled++
+				}
+			}
+			if enabled == 0 {
+				fmt.Fprintln(w.opts.Out, w.yellow("At least one channel should be enabled."))
+				continue
+			}
+			return nil
+		case low == "all":
+			for i := range cfg.Channels {
+				cfg.Channels[i].Enabled = true
+			}
+		case low == "none":
+			for i := range cfg.Channels {
+				cfg.Channels[i].Enabled = false
+			}
+		case strings.HasPrefix(low, "rename "):
+			parts := strings.SplitN(strings.TrimSpace(cmd[7:]), " ", 2)
+			if len(parts) != 2 {
+				fmt.Fprintln(w.opts.Out, w.yellow("Usage: rename <channel_number> <New Name>"))
+				continue
+			}
+			id, err := strconv.Atoi(parts[0])
+			if err != nil {
+				fmt.Fprintln(w.opts.Out, w.yellow("Invalid channel number."))
+				continue
+			}
+			found := false
+			for i := range cfg.Channels {
+				if cfg.Channels[i].ID == id {
+					cfg.Channels[i].Name = strings.TrimSpace(parts[1])
+					found = true
+					break
+				}
+			}
+			if !found {
+				fmt.Fprintf(w.opts.Out, "%s Channel %d not found.\n", w.yellow("!"), id)
+			}
+		default:
+			ids := parseChannelList(cmd)
+			if len(ids) == 0 {
+				fmt.Fprintln(w.opts.Out, w.yellow("Unrecognized command. Enter channel numbers (e.g. 1-4), 'rename 1 Gate', or 'done'."))
+				continue
+			}
+			for _, id := range ids {
+				for i := range cfg.Channels {
+					if cfg.Channels[i].ID == id {
+						cfg.Channels[i].Enabled = !cfg.Channels[i].Enabled
+					}
+				}
+			}
+		}
+	}
+}
+
+func (w *Wizard) configureNetworking(cfg *config.Config) error {
+	defaultMode := 1
+	switch cfg.Network.Mode {
+	case config.NetworkModeMultiPort:
+		defaultMode = 2
+	case config.NetworkModeStaticIPs:
+		defaultMode = 3
+	}
+
+	modeChoice, err := w.selectMenu("Choose how virtual cameras appear on your LAN:", []string{
+		"Native Linux MacVLAN — Dedicated LAN IP + real MAC per camera  [Recommended for UniFi Auto-Discovery]",
+		"Multi-Port Mode — Single host IP, ports 8001-8016 (zero host NIC changes; manual Advanced Adoption)",
+		"Static Pre-Configured IPs — You manage host interfaces/IPs yourself",
+	}, defaultMode)
+	if err != nil {
+		return err
+	}
+
+	ifaces := w.opts.ListIfaces()
+	defIface := cfg.Network.Interface
+	if defIface == "" {
+		defIface = w.opts.DefaultIface()
+	}
+
+	switch modeChoice {
+	case 1:
+		cfg.Network.Mode = config.NetworkModeMacVLAN
+		selectedIface, selectedSubnet, hostIP, err := w.selectHostInterface(ifaces, defIface)
+		if err != nil {
+			return err
+		}
+		cfg.Network.Interface = selectedIface
+
+		defSubnet := cfg.Network.MacVLAN.Subnet
+		if defSubnet == "" {
+			defSubnet = selectedSubnet
+		}
+		if defSubnet == "" {
+			defSubnet = "192.168.1.0/24"
+		}
+		subnet, err := w.promptCIDR("LAN Subnet (CIDR)", defSubnet)
+		if err != nil {
+			return err
+		}
+		cfg.Network.MacVLAN.Subnet = subnet
+
+		defGW := cfg.Network.MacVLAN.Gateway
+		if defGW == "" {
+			defGW = w.opts.DefaultGW()
+		}
+		if defGW == "" {
+			defGW = guessGatewayFromSubnet(subnet)
+		}
+		gw, err := w.promptIPv4("LAN Gateway IP", defGW)
+		if err != nil {
+			return err
+		}
+		cfg.Network.MacVLAN.Gateway = gw
+
+		defStart := cfg.Network.MacVLAN.IPStart
+		if defStart == "" {
+			defStart = network.SuggestMacVLANStartIP(subnet)
+		}
+		for {
+			ipStart, err := w.promptIPv4(fmt.Sprintf("First camera IP (Channel 1; picks %d sequential IPs outside DHCP)", len(cfg.Channels)), defStart)
+			if err != nil {
+				return err
+			}
+			endIP := offsetIPv4(ipStart, len(cfg.Channels)-1)
+			fmt.Fprintf(w.opts.Out, "  Virtual camera IP range: %s -> %s\n", w.cyan(ipStart), w.cyan(endIP))
+
+			if conflict := checkIPRangeConflict(ipStart, len(cfg.Channels), hostIP, cfg.DVR.Host, gw); conflict != "" {
+				fmt.Fprintf(w.opts.Out, "%s Warning: %s\n", w.yellow("!"), conflict)
+				ok, err := w.promptYesNo("Use this range anyway?", false)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					defStart = ipStart
+					continue
+				}
+			}
+			cfg.Network.MacVLAN.IPStart = ipStart
+			break
+		}
+
+		portChoice, err := w.selectMenu("Ports to use on each virtual camera's dedicated IP:", []string{
+			"Standard Unprivileged (ONVIF :8000, RTSP :8554)  [Recommended]",
+			"Standard Camera Ports (ONVIF :80, RTSP :554)",
+		}, 1)
+		if err != nil {
+			return err
+		}
+		onvifPort, rtspPort := 8000, 8554
+		if portChoice == 2 {
+			onvifPort, rtspPort = 80, 554
+		}
+		for i := range cfg.Channels {
+			cfg.Channels[i].BindIP = "" // re-assigned sequentially from ip_start in ApplyDefaults
+			cfg.Channels[i].ONVIFPort = onvifPort
+			cfg.Channels[i].RTSPPort = rtspPort
+		}
+
+	case 2:
+		cfg.Network.Mode = config.NetworkModeMultiPort
+		defAdv := cfg.Network.AdvertiseIP
+		if defAdv == "" {
+			defAdv = w.opts.PrimaryIP()
+		}
+		advIP, err := w.promptIPv4("Host IP address to advertise to UniFi Protect", defAdv)
+		if err != nil {
+			return err
+		}
+		cfg.Network.AdvertiseIP = advIP
+
+		baseONVIF, err := w.promptInt("Starting ONVIF port (Channel 1; increments per channel)", 8001, 1024, 65000)
+		if err != nil {
+			return err
+		}
+		baseRTSP, err := w.promptInt("Starting RTSP proxy port (Channel 1; increments per channel)", 8555, 1024, 65000)
+		if err != nil {
+			return err
+		}
+		for i := range cfg.Channels {
+			cfg.Channels[i].BindIP = ""
+			cfg.Channels[i].ONVIFPort = baseONVIF + i
+			cfg.Channels[i].RTSPPort = baseRTSP + i
+		}
+
+	case 3:
+		cfg.Network.Mode = config.NetworkModeStaticIPs
+		defStart := network.SuggestMacVLANStartIP("192.168.1.0/24")
+		ipStart, err := w.promptIPv4("First static IP (Channel 1; increments per channel)", defStart)
+		if err != nil {
+			return err
+		}
+		for i := range cfg.Channels {
+			cfg.Channels[i].BindIP = offsetIPv4(ipStart, i)
+			cfg.Channels[i].ONVIFPort = 8000
+			cfg.Channels[i].RTSPPort = 8554
+		}
+	}
+
+	wsd, err := w.promptYesNo("Enable ONVIF WS-Discovery multicast auto-discovery (UDP 3702)?", true)
+	if err != nil {
+		return err
+	}
+	cfg.Network.WSDiscovery = wsd
+	return nil
+}
+
+func (w *Wizard) selectHostInterface(ifaces []map[string]string, defIface string) (name, subnet, ip string, err error) {
+	if len(ifaces) == 0 {
+		name, err = w.promptString("Parent Linux Ethernet interface (run `ip -br link` to check)", fallbackStr(defIface, "eno1"), false)
+		return name, "", "", err
+	}
+
+	options := make([]string, 0, len(ifaces)+1)
+	defaultIdx := 1
+	for i, iface := range ifaces {
+		label := fmt.Sprintf("%-10s  IP %-18s  Subnet %-16s  MAC %s", iface["name"], iface["cidr"], iface["subnet"], iface["mac"])
+		if iface["name"] == defIface {
+			label += "  [Default]"
+			defaultIdx = i + 1
+		}
+		options = append(options, label)
+	}
+	options = append(options, "Enter interface name manually")
+
+	choice, err := w.selectMenu("Select your x86 box's parent Ethernet NIC:", options, defaultIdx)
+	if err != nil {
+		return "", "", "", err
+	}
+	if choice <= len(ifaces) {
+		sel := ifaces[choice-1]
+		return sel["name"], sel["subnet"], sel["ip"], nil
+	}
+	name, err = w.promptString("Parent Linux Ethernet interface", fallbackStr(defIface, "eno1"), false)
+	return name, "", "", err
+}
+
+func (w *Wizard) configureServices(cfg *config.Config) error {
+	authChoice, err := w.selectMenu("ONVIF adoption credentials for UniFi Protect:", []string{
+		"Use the same username & password as the Hikvision DVR  [Recommended]",
+		"Set a separate ONVIF username & password",
+		"Passthrough (accept any ONVIF login; DVR still checks RTSP login)",
+	}, 1)
+	if err != nil {
+		return err
+	}
+	switch authChoice {
+	case 1:
+		cfg.ONVIF.AuthMode = config.AuthModeValidate
+		cfg.ONVIF.Username = ""
+		cfg.ONVIF.Password = ""
+	case 2:
+		cfg.ONVIF.AuthMode = config.AuthModeValidate
+		u, err := w.promptString("ONVIF username for UniFi Protect", fallbackStr(cfg.ONVIF.Username, "unifi"), false)
+		if err != nil {
+			return err
+		}
+		p, err := w.promptPassword("ONVIF password for UniFi Protect", cfg.ONVIF.Password != "")
+		if err != nil {
+			return err
+		}
+		cfg.ONVIF.Username = u
+		if p != "" {
+			cfg.ONVIF.Password = p
+		}
+	case 3:
+		cfg.ONVIF.AuthMode = config.AuthModePassthrough
+	}
+
+	rtspChoice, err := w.selectMenu("RTSP proxy engine:", []string{
+		"Zero-Copy TCP Passthrough (fastest, ~15-25 MB RAM for all 16 streams)  [Recommended]",
+		"RTSP URI Rewrite Mode (/chN/main -> /Streaming/Channels/N01)",
+	}, 1)
+	if err != nil {
+		return err
+	}
+	if rtspChoice == 2 {
+		cfg.RTSP.Mode = config.RTSPModeRewrite
+	} else {
+		cfg.RTSP.Mode = config.RTSPModePassthrough
+	}
+
+	webOn, err := w.promptYesNo("Enable embedded Web Dashboard (16-camera matrix, live diagnostics)?", true)
+	if err != nil {
+		return err
+	}
+	cfg.Web.Enabled = webOn
+	if webOn {
+		webPort, err := w.promptInt("Web Dashboard port", 8090, 1, 65535)
+		if err != nil {
+			return err
+		}
+		cfg.Web.Listen = fmt.Sprintf(":%d", webPort)
+	}
+	return nil
+}
+
+func (w *Wizard) printSummary(cfg *config.Config) {
+	enabled := 0
+	var firstCam, lastCam *config.ChannelConfig
+	for i := range cfg.Channels {
+		if cfg.Channels[i].Enabled {
+			enabled++
+			if firstCam == nil {
+				firstCam = &cfg.Channels[i]
+			}
+			lastCam = &cfg.Channels[i]
+		}
+	}
+
+	fmt.Fprintf(w.opts.Out, "  DVR Source      : %s @ %s (HTTP :%d, RTSP :%d, user=%s)\n",
+		cfg.DVR.Model, cfg.DVR.Host, cfg.DVR.HTTPPort, cfg.DVR.RTSPPort, cfg.DVR.Username)
+	fmt.Fprintf(w.opts.Out, "  Motion Bridge   : %v\n", cfg.DVR.MotionEvents)
+	fmt.Fprintf(w.opts.Out, "  Network Mode    : %s (WS-Discovery: %v)\n", cfg.Network.Mode, cfg.Network.WSDiscovery)
+	if cfg.Network.Mode == config.NetworkModeMacVLAN && firstCam != nil && lastCam != nil {
+		fmt.Fprintf(w.opts.Out, "  MacVLAN NIC     : %s (%s, gw %s)\n",
+			cfg.Network.Interface, cfg.Network.MacVLAN.Subnet, cfg.Network.MacVLAN.Gateway)
+		fmt.Fprintf(w.opts.Out, "  Virtual Cameras : %d enabled (%s:%d -> %s:%d)\n",
+			enabled, firstCam.BindIP, firstCam.ONVIFPort, lastCam.BindIP, lastCam.ONVIFPort)
+	} else if firstCam != nil && lastCam != nil {
+		adv := cfg.AdvertiseIPForChannel(*firstCam)
+		fmt.Fprintf(w.opts.Out, "  Virtual Cameras : %d enabled (%s:%d -> %s:%d)\n",
+			enabled, adv, firstCam.ONVIFPort, adv, lastCam.ONVIFPort)
+	}
+	fmt.Fprintf(w.opts.Out, "  ONVIF Auth      : %s | RTSP Proxy: %s\n", cfg.ONVIF.AuthMode, cfg.RTSP.Mode)
+	if cfg.Web.Enabled {
+		fmt.Fprintf(w.opts.Out, "  Web Dashboard   : http://%s%s\n", w.opts.PrimaryIP(), cfg.Web.Listen)
+	}
+	fmt.Fprintln(w.opts.Out)
+}
+
+func (w *Wizard) offerSystemApply(cfg *config.Config) {
+	if !w.opts.IsRoot {
+		fmt.Fprintln(w.opts.Out)
+		fmt.Fprintln(w.opts.Out, w.bold("Next steps to run as a background service on this Linux box:"))
+		if cfg.Network.Mode == config.NetworkModeMacVLAN {
+			fmt.Fprintf(w.opts.Out, "  sudo %s net setup --config %s\n", w.opts.BinaryPath, w.opts.ConfigPath)
+		}
+		fmt.Fprintf(w.opts.Out, "  sudo %s net systemd --binary %s --config %s | sudo tee /etc/systemd/system/camerasplit.service >/dev/null\n",
+			w.opts.BinaryPath, w.opts.BinaryPath, w.opts.ConfigPath)
+		fmt.Fprintln(w.opts.Out, "  sudo systemctl daemon-reload && sudo systemctl enable --now camerasplit")
+		fmt.Fprintf(w.opts.Out, "\nOr test interactively right now:\n  %s serve --config %s\n", w.opts.BinaryPath, w.opts.ConfigPath)
+		return
+	}
+
+	fmt.Fprintln(w.opts.Out)
+	if cfg.Network.Mode == config.NetworkModeMacVLAN {
+		applyNet, err := w.promptYesNo("Configure native Linux MacVLAN interfaces & policy routing now?", true)
+		if err == nil && applyNet {
+			if err := w.opts.SetupNetFn(cfg); err != nil {
+				fmt.Fprintf(w.opts.Out, "%s MacVLAN setup failed: %v\n", w.red("✗"), err)
+			} else {
+				fmt.Fprintf(w.opts.Out, "%s Native Linux MacVLAN interfaces created.\n", w.green("✓"))
+			}
+		}
+	}
+
+	installSvc, err := w.promptYesNo("Install, enable, and start the camerasplit systemd service now?", true)
+	if err == nil && installSvc {
+		if err := w.opts.InstallSvcFn(w.opts.BinaryPath, w.opts.ConfigPath, cfg.Network.Mode == config.NetworkModeMacVLAN); err != nil {
+			fmt.Fprintf(w.opts.Out, "%s systemd install failed: %v\n", w.red("✗"), err)
+		} else {
+			fmt.Fprintf(w.opts.Out, "%s camerasplit.service is enabled and running!\n", w.green("✓"))
+			if cfg.Web.Enabled {
+				fmt.Fprintf(w.opts.Out, "\n  Open Web Dashboard : %s\n", w.cyan(fmt.Sprintf("http://%s%s", w.opts.PrimaryIP(), cfg.Web.Listen)))
+			}
+			fmt.Fprintln(w.opts.Out, "  View live logs     : journalctl -u camerasplit -f")
+			fmt.Fprintln(w.opts.Out, "  Re-run wizard      : sudo camerasplit setup")
+		}
+	}
+}
+
+// --- Interactive prompt helpers ---
+
+func (w *Wizard) selectMenu(prompt string, options []string, defaultChoice int) (int, error) {
+	fmt.Fprintln(w.opts.Out, w.bold(prompt))
+	for i, opt := range options {
+		num := fmt.Sprintf("  %d)", i+1)
+		if i+1 == defaultChoice {
+			fmt.Fprintf(w.opts.Out, "%s %s\n", w.cyan(num), opt)
+		} else {
+			fmt.Fprintf(w.opts.Out, "%s %s\n", num, opt)
+		}
+	}
+	for {
+		fmt.Fprintf(w.opts.Out, "Select [1-%d] (default %d): ", len(options), defaultChoice)
+		line, err := w.readLine()
+		if err != nil {
+			return 0, err
+		}
+		if line == "" {
+			return defaultChoice, nil
+		}
+		n, convErr := strconv.Atoi(line)
+		if convErr == nil && n >= 1 && n <= len(options) {
+			return n, nil
+		}
+		fmt.Fprintf(w.opts.Out, "%s Please enter a number between 1 and %d.\n", w.yellow("!"), len(options))
+	}
+}
+
+func (w *Wizard) promptString(label, def string, allowEmpty bool) (string, error) {
+	for {
+		if def != "" {
+			fmt.Fprintf(w.opts.Out, "%s [%s]: ", label, def)
+		} else {
+			fmt.Fprintf(w.opts.Out, "%s: ", label)
+		}
+		line, err := w.readLine()
+		if err != nil {
+			return "", err
+		}
+		if line == "" {
+			if def != "" || allowEmpty {
+				return def, nil
+			}
+			fmt.Fprintln(w.opts.Out, w.yellow("Value cannot be empty."))
+			continue
+		}
+		return line, nil
+	}
+}
+
+func (w *Wizard) promptInt(label string, def, minVal, maxVal int) (int, error) {
+	for {
+		fmt.Fprintf(w.opts.Out, "%s [%d]: ", label, def)
+		line, err := w.readLine()
+		if err != nil {
+			return 0, err
+		}
+		if line == "" {
+			return def, nil
+		}
+		n, convErr := strconv.Atoi(line)
+		if convErr == nil && n >= minVal && n <= maxVal {
+			return n, nil
+		}
+		fmt.Fprintf(w.opts.Out, "%s Enter a number between %d and %d.\n", w.yellow("!"), minVal, maxVal)
+	}
+}
+
+func (w *Wizard) promptIPv4(label, def string) (string, error) {
+	for {
+		val, err := w.promptString(label, def, false)
+		if err != nil {
+			return "", err
+		}
+		if ip := net.ParseIP(val); ip != nil && ip.To4() != nil {
+			return ip.To4().String(), nil
+		}
+		fmt.Fprintf(w.opts.Out, "%s %q is not a valid IPv4 address.\n", w.yellow("!"), val)
+	}
+}
+
+func (w *Wizard) promptCIDR(label, def string) (string, error) {
+	for {
+		val, err := w.promptString(label, def, false)
+		if err != nil {
+			return "", err
+		}
+		if _, ipNet, parseErr := net.ParseCIDR(val); parseErr == nil {
+			return ipNet.String(), nil
+		}
+		fmt.Fprintf(w.opts.Out, "%s %q is not a valid CIDR subnet (example: 192.168.1.0/24).\n", w.yellow("!"), val)
+	}
+}
+
+func (w *Wizard) promptYesNo(label string, defYes bool) (bool, error) {
+	hint := "[Y/n]"
+	if !defYes {
+		hint = "[y/N]"
+	}
+	for {
+		fmt.Fprintf(w.opts.Out, "%s %s: ", label, hint)
+		line, err := w.readLine()
+		if err != nil {
+			return false, err
+		}
+		low := strings.ToLower(strings.TrimSpace(line))
+		if low == "" {
+			return defYes, nil
+		}
+		if low == "y" || low == "yes" {
+			return true, nil
+		}
+		if low == "n" || low == "no" {
+			return false, nil
+		}
+		fmt.Fprintln(w.opts.Out, w.yellow("Please answer y or n."))
+	}
+}
+
+func (w *Wizard) promptPassword(label string, hasExisting bool) (string, error) {
+	if hasExisting {
+		fmt.Fprintf(w.opts.Out, "%s [Enter to keep existing]: ", label)
+	} else {
+		fmt.Fprintf(w.opts.Out, "%s: ", label)
+	}
+	if w.opts.IsTTY {
+		if f, ok := w.opts.In.(*os.File); ok {
+			b, err := term.ReadPassword(int(f.Fd()))
+			fmt.Fprintln(w.opts.Out)
+			if err != nil {
+				return "", err
+			}
+			return strings.TrimSpace(string(b)), nil
+		}
+	}
+	return w.readLine()
+}
+
+func (w *Wizard) readLine() (string, error) {
+	line, err := w.reader.ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return "", err
+	}
+	return strings.TrimSpace(line), nil
+}
+
+// --- Pure utility helpers ---
+
+func parseChannelList(input string) []int {
+	var ids []int
+	for _, part := range strings.Split(input, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if dash := strings.IndexByte(part, '-'); dash > 0 {
+			a, err1 := strconv.Atoi(strings.TrimSpace(part[:dash]))
+			b, err2 := strconv.Atoi(strings.TrimSpace(part[dash+1:]))
+			if err1 == nil && err2 == nil && a >= 1 && b >= a && b <= 64 {
+				for i := a; i <= b; i++ {
+					ids = append(ids, i)
+				}
+			}
+			continue
+		}
+		if n, err := strconv.Atoi(part); err == nil && n >= 1 && n <= 64 {
+			ids = append(ids, n)
+		}
+	}
+	return ids
+}
+
+func offsetIPv4(startIP string, offset int) string {
+	ip := net.ParseIP(startIP).To4()
+	if ip == nil {
+		return startIP
+	}
+	out := make(net.IP, 4)
+	val := binary.BigEndian.Uint32(ip) + uint32(offset)
+	binary.BigEndian.PutUint32(out, val)
+	return out.String()
+}
+
+func guessGatewayFromSubnet(cidr string) string {
+	_, ipNet, err := net.ParseCIDR(cidr)
+	if err != nil {
+		return "192.168.1.1"
+	}
+	base := ipNet.IP.To4()
+	if base == nil {
+		return "192.168.1.1"
+	}
+	gw := make(net.IP, 4)
+	copy(gw, base)
+	gw[3]++
+	return gw.String()
+}
+
+func checkIPRangeConflict(startIP string, count int, hostIP, dvrHost, gateway string) string {
+	ip := net.ParseIP(startIP).To4()
+	if ip == nil {
+		return ""
+	}
+	startVal := binary.BigEndian.Uint32(ip)
+	endVal := startVal + uint32(count-1)
+	check := func(name, candidate string) string {
+		c := net.ParseIP(candidate).To4()
+		if c == nil {
+			return ""
+		}
+		v := binary.BigEndian.Uint32(c)
+		if v >= startVal && v <= endVal {
+			return fmt.Sprintf("camera range overlaps with %s (%s)", name, candidate)
+		}
+		return ""
+	}
+	if m := check("this Linux box", hostIP); m != "" {
+		return m
+	}
+	if m := check("your Hikvision DVR", dvrHost); m != "" {
+		return m
+	}
+	if m := check("your LAN gateway", gateway); m != "" {
+		return m
+	}
+	return ""
+}
+
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	if max <= 3 {
+		return s[:max]
+	}
+	return s[:max-3] + "..."
+}
+
+func fallbackStr(val, def string) string {
+	if strings.TrimSpace(val) != "" {
+		return val
+	}
+	return def
+}

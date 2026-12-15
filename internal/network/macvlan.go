@@ -3,6 +3,7 @@ package network
 import (
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -348,3 +349,64 @@ func ListHostInterfaces() []map[string]string {
 	}
 	return result
 }
+
+// DetectDefaultGateway returns the host's default IPv4 gateway (e.g. "192.168.1.1") via `ip -4 route show default`.
+func DetectDefaultGateway() string {
+	if out, err := exec.Command("ip", "-4", "route", "show", "default").Output(); err == nil {
+		fields := strings.Fields(string(out))
+		for i := 0; i < len(fields)-1; i++ {
+			if fields[i] == "via" && net.ParseIP(fields[i+1]) != nil {
+				return fields[i+1]
+			}
+		}
+	}
+	return ""
+}
+
+// SuggestMacVLANStartIP picks a sensible starting IP for 16 virtual cameras inside subnetCIDR
+// (e.g. .201 for a /24 or larger, or +20 inside smaller subnets).
+func SuggestMacVLANStartIP(subnetCIDR string) string {
+	_, ipNet, err := net.ParseCIDR(strings.TrimSpace(subnetCIDR))
+	if err != nil {
+		return "192.168.1.201"
+	}
+	base := ipNet.IP.To4()
+	if base == nil {
+		return "192.168.1.201"
+	}
+	ones, bits := ipNet.Mask.Size()
+	hostBits := bits - ones
+	if hostBits >= 8 {
+		return fmt.Sprintf("%d.%d.%d.201", base[0], base[1], base[2])
+	}
+	ip := make(net.IP, 4)
+	copy(ip, base)
+	ip[3] += 10
+	return ip.String()
+}
+
+// InstallSystemdService writes /etc/systemd/system/camerasplit.service, reloads systemd,
+// enables the unit on boot, and restarts it. Requires root.
+func InstallSystemdService(binaryPath, configPath string, withMacVLAN bool) error {
+	unit := GenerateSystemdUnit(binaryPath, configPath, withMacVLAN)
+	if err := writeSystemdUnitFile("/etc/systemd/system/camerasplit.service", unit); err != nil {
+		return err
+	}
+	for _, args := range [][]string{
+		{"daemon-reload"},
+		{"enable", "camerasplit.service"},
+		{"restart", "camerasplit.service"},
+	} {
+		cmd := exec.Command("systemctl", args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("systemctl %s failed (%v): %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}
+
+func writeSystemdUnitFile(path, content string) error {
+	return os.WriteFile(path, []byte(content), 0o644)
+}
+
+

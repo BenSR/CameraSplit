@@ -18,9 +18,10 @@ import (
 	"github.com/BenSR/CameraSplit/internal/manager"
 	"github.com/BenSR/CameraSplit/internal/network"
 	"github.com/BenSR/CameraSplit/internal/web"
+	"github.com/BenSR/CameraSplit/internal/wizard"
 )
 
-var version = "1.0.0"
+var version = "1.1.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -33,6 +34,8 @@ func main() {
 
 	var err error
 	switch cmd {
+	case "setup", "configure", "config":
+		err = runSetup(args)
 	case "serve":
 		err = runServe(args)
 	case "init":
@@ -56,6 +59,10 @@ func main() {
 	}
 
 	if err != nil {
+		if errors.Is(err, wizard.ErrCancelled) {
+			fmt.Println("Setup cancelled.")
+			return
+		}
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
@@ -69,8 +76,9 @@ Usage:
   camerasplit <command> [flags]
 
 Commands:
+  setup       Interactive menu-driven setup wizard (recommended — no flags to memorize)
   serve       Start all virtual ONVIF cameras, RTSP/snapshot proxies, WS-Discovery, and Web UI
-  init        Generate a DS-7216HUHI-K2 configuration file (optionally auto-discovering from DVR)
+  init        Non-interactive config generator (for scripts/automation)
   discover    Query a Hikvision DVR via ISAPI to inspect channels, resolutions, and H.264/H.265 status
   net         Manage native Linux MacVLAN interfaces, ARP isolation, policy routing, and systemd unit
                 net setup    [--config ...]  Create cs_cam01..16 MacVLAN interfaces + routes (needs root/CAP_NET_ADMIN)
@@ -82,10 +90,29 @@ Commands:
   version     Print version information
 
 Examples:
-  camerasplit init --dvr-host 192.168.1.64 --dvr-user admin --dvr-pass secret --discover --out camerasplit.yaml
-  camerasplit init --dvr-host 192.168.1.64 --mode macvlan --iface eno1 --subnet 192.168.1.0/24 --gateway 192.168.1.1 --ip-start 192.168.1.201
-  camerasplit serve --config camerasplit.yaml
+  sudo camerasplit setup
+  camerasplit setup --config ./camerasplit.yaml
+  camerasplit serve --config /etc/camerasplit/camerasplit.yaml
 `, version)
+}
+
+func runSetup(args []string) error {
+	fs := flag.NewFlagSet("setup", flag.ExitOnError)
+	defaultCfg := "camerasplit.yaml"
+	isRoot := os.Geteuid() == 0
+	if isRoot {
+		defaultCfg = "/etc/camerasplit/camerasplit.yaml"
+	}
+	cfgPath := fs.String("config", defaultCfg, "Path to save/edit YAML configuration file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	w := wizard.New(wizard.Options{
+		ConfigPath: *cfgPath,
+		IsRoot:     isRoot,
+	})
+	_, err := w.Run(context.Background())
+	return err
 }
 
 func newLogger(debug bool) *slog.Logger {
