@@ -15,17 +15,17 @@ func TestWizardMacVLANWithDiscoveryAndSystemd(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "camerasplit.yaml")
 
 	input := strings.Join([]string{
-		"1",             // Model: DS-7216HUHI-K2
-		"192.168.10.64", // DVR host
+		"1",             // Step 1: Model: DS-7216HUHI-K2
+		"1",             // Step 2: DVR on same LAN
+		"192.168.10.64", // Step 3: DVR host
 		"",              // HTTP 80
 		"",              // RTSP 554
 		"",              // user admin
 		"Secret99",      // password
 		"y",             // auto-discover
-		"1",             // keep discovered channels
+		"1",             // Step 4: keep discovered channels
 		"y",             // motion events
-		"1",             // DVR on same LAN
-		"1",             // MacVLAN mode
+		"1",             // Step 5: MacVLAN mode
 		"1",             // NIC eno1
 		"0",             // Uplink VLAN 0 (untagged)
 		"",              // subnet 192.168.10.0/24
@@ -33,17 +33,16 @@ func TestWizardMacVLANWithDiscoveryAndSystemd(t *testing.T) {
 		"",              // ip_start 192.168.10.201
 		"1",             // ports 8000/8554
 		"y",             // WS-Discovery
-		"1",             // Auth: DVR creds
+		"1",             // Step 6: Auth: DVR creds
 		"1",             // RTSP: passthrough
 		"y",             // Web UI
 		"",              // Web port 8090
-		"y",             // Save
-		"y",             // Setup network
-		"y",             // Install systemd
+		"y",             // Step 7: Save
+		"1",             // Cutover: 1 = Go live NOW
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
-	var netCalled, svcCalled bool
+	var netCalled, svcCalled, stageCalled bool
 
 	w := New(Options{
 		ConfigPath: cfgPath,
@@ -60,6 +59,7 @@ func TestWizardMacVLANWithDiscoveryAndSystemd(t *testing.T) {
 		DefaultIface: func() string { return "eno1" },
 		DefaultGW:    func() string { return "192.168.10.1" },
 		PrimaryIP:    func() string { return "192.168.10.20" },
+		ActiveSSHFn:  func() (string, string) { return "eno1", "192.168.10.20" },
 		DiscoverFn: func(ctx context.Context, host string, httpPort, rtspPort int, user, pass string) (*hikvision.DiscoveryResult, error) {
 			res := &hikvision.DiscoveryResult{
 				Device: hikvision.DeviceInfo{Model: "DS-7216HUHI-K2", FirmwareVersion: "V4.30.210"},
@@ -87,14 +87,21 @@ func TestWizardMacVLANWithDiscoveryAndSystemd(t *testing.T) {
 			}
 			return nil
 		},
+		StageSvcFn: func(binaryPath, configPath string, withNetSetup bool) error {
+			stageCalled = true
+			return nil
+		},
 	})
 
 	cfg, err := w.Run(context.Background())
 	if err != nil {
 		t.Fatalf("Wizard.Run failed: %v\nOutput:\n%s", err, out.String())
 	}
-	if !netCalled || !svcCalled {
-		t.Fatalf("expected SetupNetFn (%v) and InstallSvcFn (%v) to be called", netCalled, svcCalled)
+	if !netCalled || !svcCalled || stageCalled {
+		t.Fatalf("expected SetupNetFn (%v) and InstallSvcFn (%v) called and StageSvcFn (%v) not called", netCalled, svcCalled, stageCalled)
+	}
+	if !strings.Contains(out.String(), "PROTECTED") || !strings.Contains(out.String(), "[ACTIVE SSH - UDM DHCP]") {
+		t.Errorf("expected active SSH protection banner & uplink tag in output:\n%s", out.String())
 	}
 
 	loaded, err := config.Load(cfgPath)
@@ -121,47 +128,50 @@ func TestWizardMacVLANWithDiscoveryAndSystemd(t *testing.T) {
 	}
 }
 
-func TestWizardDualNICDVRProxyPort(t *testing.T) {
+func TestWizardDualNICDVRProxyPortPreSetupAndStagedCutover(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "camerasplit.yaml")
 
-	// Simulate 4-NIC server:
-	//   enp1s0 -> UDM uplink (VLAN 20, MacVLAN cameras 192.168.20.201..216)
+	// Simulate 4-NIC server over SSH on enp1s0:
+	//   enp1s0 -> Active SSH + UDM uplink (stays on UDM DHCP; excluded from DVR NIC picker!)
 	//   enp2s0 -> Direct cable to Hikvision DS-7216HUHI-K2 (LINK UP, VLAN 50, built-in DHCP 10.72.16.10, Web proxy :8091)
 	//   enp3s0, enp4s0 -> unused spare ports
 	input := strings.Join([]string{
-		"1",              // DS-7216HUHI-K2 (16ch)
-		"10.72.16.10",    // DVR host
-		"",               // HTTP 80
-		"",               // RTSP 554
-		"",               // admin
-		"HikPass!",       // pass
-		"n",              // skip live discovery before NIC setup
-		"1",              // keep all 16 channels
-		"y",              // motion events
-		"2",              // Dedicated DVR Proxy NIC!
-		"",               // accept auto-suggested DVR NIC (enp2s0 — LINK UP!)
-		"50",             // DVR Port VLAN 50
-		"1",              // Built-in isolated DHCP server (10.72.16.1/24 -> 10.72.16.10)
-		"y",              // Enable DVR Admin Web UI proxy
-		"8091",           // Web proxy port
-		"1",              // MacVLAN mode on UDM uplink
-		"",               // accept auto-suggested Uplink NIC (enp1s0; enp2s0 excluded!)
-		"20",             // Uplink VLAN 20
+		"1",               // Step 1: DS-7216HUHI-K2 (16ch)
+		"2",               // Step 2: Dedicated DVR Proxy NIC!
+		"",                // accept auto-suggested DVR NIC (enp2s0 — LINK UP; enp1s0 excluded!)
+		"50",              // DVR Port VLAN 50
+		"1",               // Built-in isolated DHCP server (10.72.16.1/24 -> 10.72.16.10)
+		"y",               // Enable DVR Admin Web UI proxy
+		"8091",            // Web proxy port
+		"y",               // Bring up DVR proxy port right now before Step 3 discovery!
+		"",                // Step 3: accept DVR host 10.72.16.10 (auto-filled by Step 2!)
+		"",                // HTTP 80
+		"",                // RTSP 554
+		"",                // admin
+		"HikPass!",        // pass
+		"y",               // auto-discover immediately over the already-up DVR port
+		"1",               // Step 4: keep discovered channels
+		"y",               // motion events
+		"1",               // Step 5: MacVLAN mode on UDM uplink
+		"",                // accept auto-suggested Uplink NIC (enp1s0 [ACTIVE SSH - UDM DHCP]; enp2s0 excluded!)
+		"20",              // Uplink VLAN 20
 		"192.168.20.0/24", // Uplink VLAN subnet
-		"192.168.20.1",   // UDM gateway
-		"192.168.20.201", // First camera IP
-		"1",              // Ports 8000/8554
-		"y",              // WS-Discovery
-		"1",              // Auth: DVR creds
-		"1",              // RTSP: passthrough
-		"y",              // Web UI
-		"",               // Web port 8090
-		"y",              // Save
-		"y",              // Apply network setup
-		"y",              // Install systemd
+		"192.168.20.1",    // UDM gateway
+		"192.168.20.201",  // First camera IP
+		"1",               // Ports 8000/8554
+		"y",               // WS-Discovery
+		"1",               // Step 6: Auth: DVR creds
+		"1",               // RTSP: passthrough
+		"y",               // Web UI
+		"",                // Web port 8090
+		"y",               // Step 7: Save
+		"2",               // Cutover: 2 = Stage for UDM cutover (do NOT start MacVLAN yet!)
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
+	var order []string
+	var netCalled, installCalled, stageCalled bool
+
 	w := New(Options{
 		ConfigPath: cfgPath,
 		BinaryPath: "/usr/local/bin/camerasplit",
@@ -180,8 +190,50 @@ func TestWizardDualNICDVRProxyPort(t *testing.T) {
 		DefaultIface: func() string { return "enp1s0" },
 		DefaultGW:    func() string { return "192.168.1.1" },
 		PrimaryIP:    func() string { return "192.168.1.50" },
-		SetupNetFn:   func(cfg *config.Config) error { return nil },
-		InstallSvcFn: func(binaryPath, configPath string, withNetSetup bool) error { return nil },
+		ActiveSSHFn:  func() (string, string) { return "enp1s0", "192.168.1.50" },
+		SetupDVRPortFn: func(cfg *config.Config) error {
+			order = append(order, "dvr_port_up")
+			if cfg.Network.DVRPort.Interface != "enp2s0" {
+				t.Errorf("expected DVR port enp2s0, got %s", cfg.Network.DVRPort.Interface)
+			}
+			return nil
+		},
+		DiscoverFn: func(ctx context.Context, host string, httpPort, rtspPort int, user, pass string) (*hikvision.DiscoveryResult, error) {
+			order = append(order, "discover")
+			if host != "10.72.16.10" {
+				t.Errorf("expected auto-filled DVR host 10.72.16.10, got %s", host)
+			}
+			res := &hikvision.DiscoveryResult{
+				Device: hikvision.DeviceInfo{Model: "DS-7216HUHI-K2", FirmwareVersion: "V4.30.210"},
+			}
+			for ch := 1; ch <= 16; ch++ {
+				def := config.DefaultHikvisionChannel(ch, config.NetworkModeMultiPort)
+				res.Channels = append(res.Channels, hikvision.DiscoveredChannel{
+					ID:            ch,
+					Name:          def.Name,
+					SignalPresent: true,
+					MainStream:    def.MainStream,
+					SubStream:     def.SubStream,
+				})
+			}
+			return res, nil
+		},
+		SetupNetFn: func(cfg *config.Config) error {
+			netCalled = true
+			return nil
+		},
+		InstallSvcFn: func(binaryPath, configPath string, withNetSetup bool) error {
+			installCalled = true
+			return nil
+		},
+		StageSvcFn: func(binaryPath, configPath string, withNetSetup bool) error {
+			stageCalled = true
+			order = append(order, "stage_svc")
+			if !withNetSetup {
+				t.Errorf("expected withNetSetup=true for staged dual-NIC MacVLAN service")
+			}
+			return nil
+		},
 	})
 
 	cfg, err := w.Run(context.Background())
@@ -189,6 +241,13 @@ func TestWizardDualNICDVRProxyPort(t *testing.T) {
 		t.Fatalf("Dual-NIC Wizard.Run failed: %v\nOutput:\n%s", err, out.String())
 	}
 
+	// Verify exact SSH-safe execution sequence: DVR port brought up BEFORE discovery, then staged cutover.
+	if strings.Join(order, "->") != "dvr_port_up->discover->stage_svc" {
+		t.Fatalf("unexpected operation sequence: got %v, want [dvr_port_up discover stage_svc]", order)
+	}
+	if netCalled || installCalled || !stageCalled {
+		t.Fatalf("staged cutover violated: netCalled=%v installCalled=%v stageCalled=%v", netCalled, installCalled, stageCalled)
+	}
 	if !cfg.Network.DVRPort.Enabled || cfg.Network.DVRPort.Interface != "enp2s0" || cfg.Network.DVRPort.VLANID != 50 {
 		t.Errorf("DVRPort unexpected: %+v", cfg.Network.DVRPort)
 	}
@@ -207,41 +266,42 @@ func TestWizardMultiPortAndChannelEditor(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "camerasplit.yaml")
 
 	input := strings.Join([]string{
-		"3",                   // Model: 4-channel
-		"10.0.0.50",           // DVR host
+		"3",                   // Step 1: Model: 4-channel
+		"1",                   // Step 2: DVR on same LAN
+		"10.0.0.50",           // Step 3: DVR host
 		"",                    // HTTP 80
 		"",                    // RTSP 554
 		"",                    // admin
 		"pw123",               // pass
 		"n",                   // skip live discovery
-		"3",                   // interactive channel editor
+		"3",                   // Step 4: interactive channel editor
 		"rename 1 Front Door", // rename ch1
 		"add 2",               // grow from 4 -> 6 channels
 		"remove 4",            // remove ch4 -> 5 channels total (1,2,3,5,6)
 		"3",                   // disable ch3
 		"done",                // finish editor
 		"n",                   // motion events off
-		"1",                   // DVR on same LAN
-		"2",                   // Multi-Port mode
+		"2",                   // Step 5: Multi-Port mode
 		"10.0.0.10",           // advertise IP
 		"8001",                // base ONVIF port
 		"8555",                // base RTSP port
 		"y",                   // WS-Discovery
-		"3",                   // Passthrough ONVIF auth
+		"3",                   // Step 6: Passthrough ONVIF auth
 		"2",                   // Rewrite RTSP mode
 		"y",                   // Web UI
 		"8095",                // Web port
-		"y",                   // Save
+		"y",                   // Step 7: Save
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
 	w := New(Options{
-		ConfigPath: cfgPath,
-		In:         strings.NewReader(input),
-		Out:        &out,
-		IsRoot:     false,
-		NoColor:    true,
-		PrimaryIP:  func() string { return "10.0.0.10" },
+		ConfigPath:  cfgPath,
+		In:          strings.NewReader(input),
+		Out:         &out,
+		IsRoot:      false,
+		NoColor:     true,
+		PrimaryIP:   func() string { return "10.0.0.10" },
+		ActiveSSHFn: func() (string, string) { return "", "" },
 	})
 
 	cfg, err := w.Run(context.Background())

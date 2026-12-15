@@ -248,8 +248,11 @@ func sysctlIface(name string) string {
 }
 
 // ApplySetup executes the Linux ip/sysctl commands directly to bring up DVR port, VLANs, and MacVLAN interfaces.
-// Requires root or CAP_NET_ADMIN.
+// Requires root or CAP_NET_ADMIN. Refuses to flush the interface carrying an active SSH session.
 func ApplySetup(cfg *config.Config) error {
+	if err := ValidateSafeDVRPort(cfg); err != nil {
+		return err
+	}
 	script, err := GenerateSetupScript(cfg)
 	if err != nil {
 		return err
@@ -257,6 +260,83 @@ func ApplySetup(cfg *config.Config) error {
 	cmd := exec.Command("bash", "-c", script)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("network setup failed (%v): %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// GenerateDVRPortSetupScript produces a minimal script that configures ONLY the dedicated
+// Hikvision DVR proxy NIC (never touching the UDM uplink or MacVLANs yet).
+// Used during pre-setup so live DVR ISAPI auto-discovery works over the dedicated NIC immediately.
+func GenerateDVRPortSetupScript(cfg *config.Config) (string, error) {
+	if !cfg.Network.DVRPort.Enabled {
+		return "", nil
+	}
+	tmp := *cfg
+	tmp.Network.Mode = config.NetworkModeMultiPort
+	tmp.Network.VLANID = 0
+	return GenerateSetupScript(&tmp)
+}
+
+// ApplyDVRPortOnly brings up ONLY the dedicated Hikvision DVR proxy port NIC (SSH-safe).
+func ApplyDVRPortOnly(cfg *config.Config) error {
+	if !cfg.Network.DVRPort.Enabled {
+		return nil
+	}
+	if err := ValidateSafeDVRPort(cfg); err != nil {
+		return err
+	}
+	script, err := GenerateDVRPortSetupScript(cfg)
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command("bash", "-c", script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("DVR port setup failed (%v): %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// DetectActiveSSHInterface inspects $SSH_CONNECTION (set by OpenSSH) and returns the
+// Linux interface name and IP currently carrying the user's SSH session, if any.
+func DetectActiveSSHInterface() (ifaceName, serverIP string) {
+	return detectSSHInterfaceFromEnv(os.Getenv("SSH_CONNECTION"))
+}
+
+func detectSSHInterfaceFromEnv(sshConn string) (ifaceName, serverIP string) {
+	fields := strings.Fields(strings.TrimSpace(sshConn))
+	if len(fields) < 3 {
+		return "", ""
+	}
+	targetIP := net.ParseIP(fields[2])
+	if targetIP == nil {
+		return "", ""
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return "", targetIP.String()
+	}
+	for _, iface := range ifaces {
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP.Equal(targetIP) {
+				return iface.Name, targetIP.String()
+			}
+		}
+	}
+	return "", targetIP.String()
+}
+
+// ValidateSafeDVRPort ensures CameraSplit never flushes or hijacks the interface carrying the live SSH session.
+func ValidateSafeDVRPort(cfg *config.Config) error {
+	if !cfg.Network.DVRPort.Enabled {
+		return nil
+	}
+	sshIface, sshIP := DetectActiveSSHInterface()
+	if sshIface != "" && cfg.Network.DVRPort.EffectiveInterface() == sshIface {
+		return fmt.Errorf("refusing to configure %s as the DVR proxy port because your active SSH session (%s) is connected on it; choose a different spare NIC", sshIface, sshIP)
 	}
 	return nil
 }
@@ -528,15 +608,28 @@ func SuggestMacVLANStartIP(subnetCIDR string, cameraCount int) string {
 // InstallSystemdService writes /etc/systemd/system/camerasplit.service, reloads systemd,
 // enables the unit on boot, and restarts it. Requires root.
 func InstallSystemdService(binaryPath, configPath string, withNetSetup bool) error {
+	return installSystemd(binaryPath, configPath, withNetSetup, true)
+}
+
+// StageSystemdService writes and enables /etc/systemd/system/camerasplit.service without starting it yet,
+// allowing the admin to finish UDM DHCP/VLAN updates before running `sudo systemctl start camerasplit`.
+func StageSystemdService(binaryPath, configPath string, withNetSetup bool) error {
+	return installSystemd(binaryPath, configPath, withNetSetup, false)
+}
+
+func installSystemd(binaryPath, configPath string, withNetSetup, startNow bool) error {
 	unit := GenerateSystemdUnit(binaryPath, configPath, withNetSetup)
 	if err := writeSystemdUnitFile("/etc/systemd/system/camerasplit.service", unit); err != nil {
 		return err
 	}
-	for _, args := range [][]string{
+	steps := [][]string{
 		{"daemon-reload"},
 		{"enable", "camerasplit.service"},
-		{"restart", "camerasplit.service"},
-	} {
+	}
+	if startNow {
+		steps = append(steps, []string{"restart", "camerasplit.service"})
+	}
+	for _, args := range steps {
 		cmd := exec.Command("systemctl", args...)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("systemctl %s failed (%v): %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))

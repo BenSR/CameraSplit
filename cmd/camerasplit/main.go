@@ -21,7 +21,7 @@ import (
 	"github.com/BenSR/CameraSplit/internal/wizard"
 )
 
-var version = "1.3.0"
+var version = "1.4.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -82,6 +82,7 @@ Commands:
   discover    Query a Hikvision DVR/NVR via ISAPI to inspect channels, resolutions, and H.264/H.265 status
   net         Manage native Linux MacVLAN interfaces, DVR proxy NIC, VLANs, routing, and systemd unit
                 net setup    [--config ...]  Configure DVR proxy port, VLANs, MacVLANs + routes (needs root/CAP_NET_ADMIN)
+                net dvr-port [--config ...]  Bring up ONLY the isolated DVR proxy port (SSH uplink untouched)
                 net teardown [--config ...]  Remove CameraSplit MacVLAN/VLAN interfaces + routes
                 net script   [--config ...]  Print the exact idempotent Linux setup script
                 net status   [--config ...]  Inspect live OS interface health
@@ -356,7 +357,7 @@ func printDiscoveryTable(res *hikvision.DiscoveryResult) {
 
 func runNet(args []string) error {
 	if len(args) < 1 {
-		return errors.New("usage: camerasplit net <setup|teardown|script|status|systemd> [--config camerasplit.yaml]")
+		return errors.New("usage: camerasplit net <setup|dvr-port|teardown|script|status|systemd> [--config camerasplit.yaml]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("net "+sub, flag.ExitOnError)
@@ -385,6 +386,12 @@ func runNet(args []string) error {
 		}
 		fmt.Println("Native Linux MacVLAN interfaces, ARP isolation, and policy routes configured.")
 		return nil
+	case "dvr-port":
+		if err := network.ApplyDVRPortOnly(cfg); err != nil {
+			return err
+		}
+		fmt.Printf("Isolated DVR proxy port %s configured (SSH uplink untouched).\n", cfg.Network.DVRPort.EffectiveInterface())
+		return nil
 	case "teardown":
 		if err := network.ApplyTeardown(cfg); err != nil {
 			return err
@@ -412,7 +419,7 @@ func runNet(args []string) error {
 		fmt.Print(network.GenerateSystemdUnit(*binPath, *cfgPath, cfg.NeedsNetworkSetup()))
 		return nil
 	default:
-		return fmt.Errorf("unknown net subcommand %q (expected setup, teardown, script, status, or systemd)", sub)
+		return fmt.Errorf("unknown net subcommand %q (expected setup, dvr-port, teardown, script, status, or systemd)", sub)
 	}
 }
 

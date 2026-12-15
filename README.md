@@ -169,6 +169,49 @@ Open the embedded Web Dashboard at **`http://<your-x86-box-ip>:8090`**.
 
 ---
 
+## Zero-Lockout Cutover Playbook (Over SSH — No Monitor, No Cable Swaps)
+
+You do **not** need to move Ethernet cables between ports or risk losing SSH access during cutover.
+
+**Why this works seamlessly:**
+- **Port 1 (Uplink, e.g., `enp1s0`) stays on UDM DHCP permanently** (given a Fixed IP reservation in UniFi Network). CameraSplit **never flushes** your uplink NIC's own IP or default route — it detects your active SSH interface via `$SSH_CONNECTION`, locks it out of DVR port selection, and attaches virtual cameras (`cs_cam*`) and optional tagged VLANs (`enp1s0.20`) purely as child interfaces with independent source-policy routing tables (`1001+`).
+- **Port 2 (DVR Proxy Port, e.g., `enp2s0`)** is plugged directly into the Hikvision DVR from the start.
+- **Ports 3 & 4** stay completely untouched (optional spare/rescue ports if you ever want a fallback UDM DHCP port).
+
+### Step-by-Step Cutover Sequence
+
+1. **Plug cables ONCE (before powering on or installing):**
+   - **Port 1 (`enp1s0`)** &rarr; UDM / UniFi switch (gets a normal UDM DHCP lease right away).
+   - **Port 2 (`enp2s0`)** &rarr; Hikvision DVR Ethernet port directly.
+2. **SSH into the Linux box over Port 1:**
+   ```bash
+   ssh root@<udm-dhcp-ip>
+   ```
+3. **Run the one-line installer & SSH-safe wizard:**
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/BenSR/CameraSplit/main/scripts/get-camerasplit.sh | sudo bash
+   ```
+   Inside the 7-step wizard:
+   - The banner confirms **`Active SSH : enp1s0 (<ip>) — PROTECTED`**.
+   - **Step 2 (Pre-Setup DVR Port):** Select **Dedicated spare NIC** &rarr; `enp1s0` is automatically excluded, and `enp2s0` (`LINK UP`) is auto-selected. Answer **`Y`** to bring up **only** `enp2s0` immediately (your SSH session on `enp1s0` is untouched).
+   - **Step 3 (Auto-Discovery):** CameraSplit connects directly over `enp2s0` to discover your Hikvision channels and flag any H.265 streams. *(If using CameraSplit's built-in DHCP server on `enp2s0` and the DVR hasn't leased `10.72.16.10` yet, skip live discovery here and re-run `sudo camerasplit setup` &rarr; "Re-run auto-discovery" once the service starts.)*
+   - **Step 5 (UDM Uplink):** Select `enp1s0 [ACTIVE SSH - UDM DHCP]` as the MacVLAN uplink (untagged, or a tagged Camera VLAN such as `20`).
+   - **Step 7 (Safe Cutover Menu):** Choose:
+     - **Option 1 (`Go live NOW`)** — if your UDM DHCP pool is already clear of the virtual camera IPs, **or**
+     - **Option 2 (`Stage for UDM cutover`)** — installs and enables `camerasplit.service` **without** bringing up MacVLAN interfaces yet, so you can safely apply your UDM changes first while staying logged in over SSH.
+4. **Apply UDM settings (only ~2 minutes, SSH stays alive throughout):**
+   - Follow steps 1–2 of the **UDM Configuration Guide** below: set a **Fixed IP** for Port 1, shrink the UDM DHCP range so the virtual camera IPs are outside DHCP, and *(if using a tagged Camera VLAN)* keep **Native VLAN** untagged on Port 1 while tagging your Camera VLAN.
+5. **Flip the switch (if you chose Option 2 / Staged Cutover):**
+   ```bash
+   sudo systemctl start camerasplit
+   sudo camerasplit net status --config /etc/camerasplit/camerasplit.yaml
+   ```
+6. **Verify & Adopt:**
+   - Open **`http://<x86-ip>:8091`** (DVR Admin Web Proxy) if any channels need switching from H.265 to H.264.
+   - Open **`http://<x86-ip>:8090`** (CameraSplit Dashboard) to verify live snapshots, then adopt all cameras in **UniFi Protect**.
+
+---
+
 ## UniFi Dream Machine (UDM / UDM Pro / UDM SE) Configuration Guide
 
 Follow these steps in **UniFi Network** and **UniFi Protect** on your UDM so all virtual cameras adopt cleanly and stay rock-solid.
@@ -253,11 +296,12 @@ Because UniFi Protect runs locally on the UDM, Protect can reach VLANs hosted on
 
 | Command | Purpose |
 |---|---|
-| `camerasplit setup [--config <file>]` | Interactive menu-driven setup wizard (recommended — auto-detects NICs, cable links, DVR channels, and sets up `systemd`) |
+| `camerasplit setup [--config <file>]` | Interactive 7-step SSH-safe setup wizard (protects active SSH NIC, brings up DVR port before discovery, offers staged UDM cutover) |
 | `camerasplit serve --config <file>` | Run all virtual ONVIF cameras, RTSP proxies, WS-Discovery, motion bridge, DVR proxy port, and Web UI (`SIGHUP` hot-reloads) |
 | `camerasplit init [flags]` | Non-interactive config generator (`--channels N`, `--discover`, `--mode macvlan\|multiport`) |
 | `camerasplit discover --dvr-host <ip> ...` | Probe DVR/NVR via ISAPI and print channel table + H.265 compatibility warnings |
 | `camerasplit net setup --config <file>` | Create DVR proxy NIC, 802.1Q VLANs, MacVLAN interfaces (`cs_cam*`), ARP isolation sysctls, and policy routes |
+| `camerasplit net dvr-port --config <file>` | Bring up **only** the isolated DVR proxy NIC/VLAN (never touches SSH uplink or MacVLANs) |
 | `camerasplit net teardown --config <file>` | Cleanly remove all CameraSplit MacVLAN/VLAN interfaces and policy routing rules |
 | `camerasplit net status --config <file>` | Verify live Linux interface state, MACs, and IPs |
 | `camerasplit net script --config <file>` | Print the idempotent bash Linux network setup script |

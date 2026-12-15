@@ -132,3 +132,34 @@ func TestDualNICDVRPortAndVLANScript(t *testing.T) {
 	}
 }
 
+func TestDVRPortOnlyScriptNeverTouchesMacVLANOrUplink(t *testing.T) {
+	cfg := config.DefaultDS7216Config("10.72.16.10", "admin", "pw", 4)
+	cfg.Network.Mode = config.NetworkModeMacVLAN
+	cfg.Network.Interface = "enp1s0"
+	cfg.Network.VLANID = 20
+	cfg.Network.MacVLAN = config.MacVLANConfig{
+		Subnet:  "192.168.20.0/24",
+		Gateway: "192.168.20.1",
+		IPStart: "192.168.20.201",
+	}
+	cfg.Network.DVRPort = config.DVRPortConfig{
+		Enabled:   true,
+		Interface: "enp2s0",
+		LocalCIDR: "10.72.16.1/24",
+		DHCP:      true,
+	}
+	cfg.ApplyDefaults()
+
+	dvrOnly, err := GenerateDVRPortSetupScript(cfg)
+	if err != nil {
+		t.Fatalf("GenerateDVRPortSetupScript failed: %v", err)
+	}
+	if !strings.Contains(dvrOnly, "ip addr replace 10.72.16.1/24 dev enp2s0") {
+		t.Errorf("DVR-only script missing enp2s0 IP setup: %s", dvrOnly)
+	}
+	if strings.Contains(dvrOnly, "cs_cam") || strings.Contains(dvrOnly, "enp1s0") {
+		t.Errorf("DVR-only pre-setup script must NOT touch uplink enp1s0 or MacVLANs: %s", dvrOnly)
+	}
+}
+
+

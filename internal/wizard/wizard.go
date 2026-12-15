@@ -25,27 +25,32 @@ var ErrCancelled = errors.New("setup cancelled by user")
 
 // Options configures I/O and system hooks for the interactive setup wizard (injectable for tests).
 type Options struct {
-	ConfigPath   string
-	BinaryPath   string
-	In           io.Reader
-	Out          io.Writer
-	IsTTY        bool
-	IsRoot       bool
-	NoColor      bool
-	ListIfaces   func() []map[string]string
-	DefaultIface func() string
-	DefaultGW    func() string
-	PrimaryIP    func() string
-	DiscoverFn   func(ctx context.Context, host string, httpPort, rtspPort int, user, pass string) (*hikvision.DiscoveryResult, error)
-	SetupNetFn   func(cfg *config.Config) error
-	InstallSvcFn func(binaryPath, configPath string, withMacVLAN bool) error
+	ConfigPath     string
+	BinaryPath     string
+	In             io.Reader
+	Out            io.Writer
+	IsTTY          bool
+	IsRoot         bool
+	NoColor        bool
+	ListIfaces     func() []map[string]string
+	DefaultIface   func() string
+	DefaultGW      func() string
+	PrimaryIP      func() string
+	ActiveSSHFn    func() (string, string)
+	DiscoverFn     func(ctx context.Context, host string, httpPort, rtspPort int, user, pass string) (*hikvision.DiscoveryResult, error)
+	SetupDVRPortFn func(cfg *config.Config) error
+	SetupNetFn     func(cfg *config.Config) error
+	InstallSvcFn   func(binaryPath, configPath string, withNetSetup bool) error
+	StageSvcFn     func(binaryPath, configPath string, withNetSetup bool) error
 }
 
 // Wizard drives an interactive, menu-based configuration & installation flow.
 type Wizard struct {
-	opts   Options
-	reader *bufio.Reader
-	color  bool
+	opts     Options
+	reader   *bufio.Reader
+	color    bool
+	sshIface string
+	sshIP    string
 }
 
 // New creates an interactive setup Wizard with sensible defaults for real terminal usage.
@@ -85,17 +90,26 @@ func New(opts Options) *Wizard {
 	if opts.PrimaryIP == nil {
 		opts.PrimaryIP = config.DetectPrimaryIP
 	}
+	if opts.ActiveSSHFn == nil {
+		opts.ActiveSSHFn = network.DetectActiveSSHInterface
+	}
 	if opts.DiscoverFn == nil {
 		opts.DiscoverFn = func(ctx context.Context, host string, httpPort, rtspPort int, user, pass string) (*hikvision.DiscoveryResult, error) {
 			client := hikvision.NewClient(host, httpPort, rtspPort, user, pass, 10*time.Second)
 			return client.Discover(ctx)
 		}
 	}
+	if opts.SetupDVRPortFn == nil {
+		opts.SetupDVRPortFn = network.ApplyDVRPortOnly
+	}
 	if opts.SetupNetFn == nil {
 		opts.SetupNetFn = network.ApplySetup
 	}
 	if opts.InstallSvcFn == nil {
 		opts.InstallSvcFn = network.InstallSystemdService
+	}
+	if opts.StageSvcFn == nil {
+		opts.StageSvcFn = network.StageSystemdService
 	}
 
 	useColor := !opts.NoColor && os.Getenv("NO_COLOR") == ""
@@ -105,10 +119,14 @@ func New(opts Options) *Wizard {
 		useColor = false
 	}
 
+	sshIface, sshIP := opts.ActiveSSHFn()
+
 	return &Wizard{
-		opts:   opts,
-		reader: bufio.NewReader(opts.In),
-		color:  useColor,
+		opts:     opts,
+		reader:   bufio.NewReader(opts.In),
+		color:    useColor,
+		sshIface: sshIface,
+		sshIP:    sshIP,
 	}
 }
 
@@ -132,24 +150,28 @@ func (w *Wizard) banner() {
 	fmt.Fprintln(w.opts.Out, w.bold("  CameraSplit Interactive Setup — Hikvision DVR -> UniFi Protect"))
 	fmt.Fprintln(w.opts.Out, w.cyan("=================================================================="))
 	fmt.Fprintf(w.opts.Out, "  Config file : %s\n", w.opts.ConfigPath)
+	if w.sshIface != "" {
+		fmt.Fprintf(w.opts.Out, "  Active SSH  : %s (%s) — %s\n",
+			w.cyan(w.sshIface), w.sshIP, w.green("PROTECTED (stays on UDM DHCP; never flushed)"))
+	}
 	fmt.Fprintf(w.opts.Out, "  Tip         : Press %s to accept any [default] option.\n", w.bold("Enter"))
 	fmt.Fprintln(w.opts.Out)
 }
 
 func (w *Wizard) section(step int, title string) {
 	fmt.Fprintln(w.opts.Out)
-	fmt.Fprintf(w.opts.Out, "%s %s\n", w.cyan(fmt.Sprintf("[Step %d/6]", step)), w.bold(title))
+	fmt.Fprintf(w.opts.Out, "%s %s\n", w.cyan(fmt.Sprintf("[Step %d/7]", step)), w.bold(title))
 	fmt.Fprintln(w.opts.Out, w.dim("------------------------------------------------------------------"))
 }
 
-// Run executes the complete 6-step guided setup wizard and returns the resulting saved Config.
+// Run executes the complete 7-step SSH-safe guided setup wizard and returns the resulting saved Config.
 func (w *Wizard) Run(ctx context.Context) (*config.Config, error) {
 	w.banner()
 
 	var cfg *config.Config
 	discoverOnly := false
 
-	// Step 1: Check for existing configuration
+	// Step 1: Check for existing configuration / DVR model
 	if existing, err := config.Load(w.opts.ConfigPath); err == nil {
 		w.section(1, "Existing Configuration Detected")
 		fmt.Fprintf(w.opts.Out, "Found existing config for %s (%s, %d channels, mode=%s).\n\n",
@@ -179,7 +201,7 @@ func (w *Wizard) Run(ctx context.Context) (*config.Config, error) {
 	}
 
 	if cfg == nil {
-		modelChoice, err := w.selectMenu("Which Hikvision DVR / NVR are you splitting? (Auto-discovery in Step 2 adjusts to exact channels found)", []string{
+		modelChoice, err := w.selectMenu("Which Hikvision DVR / NVR are you splitting? (Auto-discovery in Step 3 adjusts to exact channels found)", []string{
 			"Hikvision DS-7216HUHI-K2 (starts with 16 channels; supports up to 32 hybrid)",
 			"Hikvision DS-7208HUHI-K2 (8-Channel)",
 			"Hikvision DS-7204HUHI-K2 (4-Channel)",
@@ -211,27 +233,35 @@ func (w *Wizard) Run(ctx context.Context) (*config.Config, error) {
 		cfg.DVR.Model = model
 	}
 
-	// Step 2: DVR Connection & Live ISAPI Discovery
-	w.section(2, "Hikvision DVR Connection & Auto-Discovery")
+	// Step 2: Pre-Setup — Physical DVR Port (configured & brought up BEFORE discovery, SSH-safe!)
+	if !discoverOnly {
+		w.section(2, "Pre-Setup: Physical Wiring & Dedicated DVR Proxy Port")
+		if err := w.configurePreSetupDVRPort(cfg); err != nil {
+			return nil, err
+		}
+	}
+
+	// Step 3: DVR Connection & Live ISAPI Discovery (now works directly over the DVR proxy NIC!)
+	w.section(3, "Hikvision DVR Connection & Auto-Discovery")
 	if err := w.configureDVR(ctx, cfg); err != nil {
 		return nil, err
 	}
 
 	if !discoverOnly {
-		// Step 3: Channels & Motion Bridge
-		w.section(3, "Channel Selection & Motion Events")
+		// Step 4: Channels & Motion Bridge
+		w.section(4, "Channel Selection & Motion Events")
 		if err := w.configureChannels(cfg); err != nil {
 			return nil, err
 		}
 
-		// Step 4: Bare-Metal Linux Networking
-		w.section(4, "Bare-Metal Linux Networking Mode")
-		if err := w.configureNetworking(cfg); err != nil {
+		// Step 5: UDM / UniFi Protect Uplink Mode
+		w.section(5, "UDM / UniFi Protect Uplink Networking")
+		if err := w.configureUplinkNetworking(cfg); err != nil {
 			return nil, err
 		}
 
-		// Step 5: ONVIF Auth, RTSP Mode & Web Dashboard
-		w.section(5, "ONVIF Security, RTSP Proxy & Web Dashboard")
+		// Step 6: ONVIF Auth, RTSP Mode & Web Dashboard
+		w.section(6, "ONVIF Security, RTSP Proxy & Web Dashboard")
 		if err := w.configureServices(cfg); err != nil {
 			return nil, err
 		}
@@ -242,8 +272,8 @@ func (w *Wizard) Run(ctx context.Context) (*config.Config, error) {
 		return nil, fmt.Errorf("configuration validation failed: %w", err)
 	}
 
-	// Step 6: Review, Save, MacVLAN Setup & systemd Service
-	w.section(6, "Review & Apply")
+	// Step 7: Review, UDM Cutover Checklist, Save & Safe Apply
+	w.section(7, "Review, UDM Cutover & Apply")
 	w.printSummary(cfg)
 
 	saveOK, err := w.promptYesNo(fmt.Sprintf("Save configuration to %s?", w.opts.ConfigPath), true)
@@ -516,35 +546,84 @@ func (w *Wizard) interactiveChannelEditor(cfg *config.Config) error {
 	}
 }
 
-func (w *Wizard) configureNetworking(cfg *config.Config) error {
+func (w *Wizard) configurePreSetupDVRPort(cfg *config.Config) error {
 	ifaces := w.opts.ListIfaces()
-	defIface := cfg.Network.Interface
-	if defIface == "" {
-		defIface = w.opts.DefaultIface()
+	uplinkDef := cfg.Network.Interface
+	if uplinkDef == "" {
+		uplinkDef = w.sshIface
+	}
+	if uplinkDef == "" {
+		uplinkDef = w.opts.DefaultIface()
 	}
 
-	// 1. Optional Dedicated DVR Proxy Port (Multi-NIC Isolation for Hikvision DVR)
+	if w.sshIface != "" {
+		fmt.Fprintf(w.opts.Out, "  %s Your SSH uplink (%s) stays on UDM DHCP throughout setup and will never be flushed.\n\n",
+			w.green("SSH-Safe:"), w.cyan(w.sshIface))
+	}
+
 	defDVRPort := 1
 	if cfg.Network.DVRPort.Enabled {
 		defDVRPort = 2
 	}
 	dvrPortChoice, err := w.selectMenu("How is your Hikvision DVR physically connected?", []string{
 		"On the same LAN / switch as this Linux box",
-		"Dedicated NIC on this multi-NIC box (Isolated DVR Proxy Port — direct cable or own VLAN)",
+		"Dedicated spare NIC on this multi-NIC box (Isolated DVR Proxy Port — direct cable or own VLAN)",
 	}, defDVRPort)
 	if err != nil {
 		return err
 	}
 
-	if dvrPortChoice == 2 {
-		if err := w.configureDVRProxyPort(cfg, ifaces, defIface); err != nil {
-			return err
-		}
-	} else {
+	if dvrPortChoice != 2 {
 		cfg.Network.DVRPort = config.DVRPortConfig{Enabled: false}
+		return nil
 	}
 
-	// 2. Uplink Side (to UDM / UniFi Protect)
+	if err := w.configureDVRProxyPort(cfg, ifaces, uplinkDef); err != nil {
+		return err
+	}
+
+	// Offer to bring up ONLY the DVR proxy NIC right now (never touching SSH uplink or MacVLANs)
+	// so Step 3 can auto-discover the already-connected Hikvision immediately!
+	if w.opts.IsRoot {
+		bringUp, err := w.promptYesNo(
+			fmt.Sprintf("Bring up the DVR proxy port (%s) right now so Step 3 can auto-discover your Hikvision? (SSH uplink untouched)",
+				cfg.Network.DVRPort.EffectiveInterface()),
+			true,
+		)
+		if err != nil {
+			return err
+		}
+		if bringUp {
+			if err := w.opts.SetupDVRPortFn(cfg); err != nil {
+				fmt.Fprintf(w.opts.Out, "%s Could not bring up DVR port yet: %v\n", w.yellow("!"), err)
+			} else {
+				fmt.Fprintf(w.opts.Out, "%s DVR proxy port %s is UP (%s). Your SSH session was untouched.\n",
+					w.green("✓"), cfg.Network.DVRPort.EffectiveInterface(), cfg.Network.DVRPort.LocalCIDR)
+				if cfg.Network.DVRPort.DHCP {
+					fmt.Fprintf(w.opts.Out, "  %s Built-in DHCP activates when camerasplit starts; if the DVR has not leased %s yet, you can skip live discovery in Step 3 and re-run discovery once running.\n",
+						w.dim("Note:"), cfg.DVR.Host)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (w *Wizard) configureUplinkNetworking(cfg *config.Config) error {
+	ifaces := w.opts.ListIfaces()
+	defIface := cfg.Network.Interface
+	if defIface == "" {
+		defIface = w.sshIface
+	}
+	if defIface == "" {
+		defIface = w.opts.DefaultIface()
+	}
+
+	if w.sshIface != "" {
+		fmt.Fprintf(w.opts.Out, "  %s Virtual cameras attach as child interfaces on your uplink NIC — %s keeps its UDM DHCP IP for SSH & Dashboard.\n\n",
+			w.green("Note:"), w.cyan(w.sshIface))
+	}
+
 	defaultMode := 1
 	switch cfg.Network.Mode {
 	case config.NetworkModeMultiPort:
@@ -611,7 +690,7 @@ func (w *Wizard) configureNetworking(cfg *config.Config) error {
 			defStart = network.SuggestMacVLANStartIP(subnet, len(cfg.Channels))
 		}
 		for {
-			ipStart, err := w.promptIPv4(fmt.Sprintf("First camera IP (Channel 1; picks %d sequential IPs outside DHCP)", len(cfg.Channels)), defStart)
+			ipStart, err := w.promptIPv4(fmt.Sprintf("First camera IP (Channel 1; picks %d sequential IPs outside UDM DHCP)", len(cfg.Channels)), defStart)
 			if err != nil {
 				return err
 			}
@@ -620,7 +699,6 @@ func (w *Wizard) configureNetworking(cfg *config.Config) error {
 
 			dvrCheckIP := cfg.DVR.Host
 			if cfg.Network.DVRPort.Enabled {
-				// DVR sits on an isolated physical NIC, so only check hostIP & gateway on uplink
 				dvrCheckIP = ""
 			}
 			if conflict := checkIPRangeConflict(ipStart, len(cfg.Channels), hostIP, dvrCheckIP, gw); conflict != "" {
@@ -708,18 +786,22 @@ func (w *Wizard) configureDVRProxyPort(cfg *config.Config, ifaces []map[string]s
 	dp := &cfg.Network.DVRPort
 	dp.Enabled = true
 
+	// Never let the user accidentally select the active SSH interface as the DVR proxy NIC.
+	excludeNIC := w.sshIface
+
 	// Suggest a non-uplink NIC (preferring one with LINK UP cable detected!)
 	defDVRNIC := dp.Interface
-	if defDVRNIC == "" {
+	if defDVRNIC == "" || defDVRNIC == excludeNIC {
+		defDVRNIC = ""
 		for _, iface := range ifaces {
-			if iface["name"] != uplinkDef && iface["carrier"] == "up" {
+			if iface["name"] != uplinkDef && iface["name"] != excludeNIC && iface["carrier"] == "up" {
 				defDVRNIC = iface["name"]
 				break
 			}
 		}
 		if defDVRNIC == "" {
 			for _, iface := range ifaces {
-				if iface["name"] != uplinkDef {
+				if iface["name"] != uplinkDef && iface["name"] != excludeNIC {
 					defDVRNIC = iface["name"]
 					break
 				}
@@ -727,14 +809,21 @@ func (w *Wizard) configureDVRProxyPort(cfg *config.Config, ifaces []map[string]s
 		}
 	}
 
-	dvrNIC, _, _, err := w.selectHostInterface(
-		"Select the physical NIC plugged into your Hikvision DS-7216HUHI-K2 (DVR Proxy Port):",
-		ifaces, defDVRNIC, "",
-	)
-	if err != nil {
-		return err
+	for {
+		dvrNIC, _, _, err := w.selectHostInterface(
+			"Select the physical NIC plugged into your Hikvision DVR (DVR Proxy Port — active SSH NIC excluded):",
+			ifaces, defDVRNIC, excludeNIC,
+		)
+		if err != nil {
+			return err
+		}
+		if w.sshIface != "" && dvrNIC == w.sshIface {
+			fmt.Fprintf(w.opts.Out, "%s %s is carrying your active SSH session — please choose a different spare NIC.\n", w.red("✗"), dvrNIC)
+			continue
+		}
+		dp.Interface = dvrNIC
+		break
 	}
-	dp.Interface = dvrNIC
 
 	dvrVLAN, err := w.promptInt("802.1Q VLAN ID on the DVR port (0 = untagged direct cable, or 1-4094)", dp.VLANID, 0, 4094)
 	if err != nil {
@@ -767,7 +856,6 @@ func (w *Wizard) configureDVRProxyPort(cfg *config.Config, ifaces []map[string]s
 			return err
 		}
 		cfg.DVR.Host = dvrIP
-		// Pick a clean peer IP in the same /24 as the DVR so the DVR answers ARP without a gateway!
 		peerIP := suggestPeerIP(dvrIP)
 		localIP, err := w.promptIPv4("Server IP to assign on the DVR port (same /24 as DVR, routed as /32)", peerIP)
 		if err != nil {
@@ -832,6 +920,9 @@ func (w *Wizard) selectHostInterface(title string, ifaces []map[string]string, d
 			addr = "(unassigned)"
 		}
 		label := fmt.Sprintf("%-10s  [%s]  IP %-18s  MAC %s", iface["name"], linkTag, addr, iface["mac"])
+		if w.sshIface != "" && iface["name"] == w.sshIface {
+			label += "  [ACTIVE SSH - UDM DHCP]"
+		}
 		if iface["name"] == defIface {
 			label += "  [Default]"
 			defaultIdx = i + 1
@@ -985,19 +1076,24 @@ func (w *Wizard) offerSystemApply(cfg *config.Config) {
 	}
 
 	fmt.Fprintln(w.opts.Out)
-	if cfg.NeedsNetworkSetup() {
-		applyNet, err := w.promptYesNo("Configure native Linux NICs (DVR proxy port / VLANs / MacVLAN & routing) now?", true)
-		if err == nil && applyNet {
+	cutoverChoice, err := w.selectMenu("How would you like to complete cutover? (Your SSH port stays on UDM DHCP either way)", []string{
+		"Go live NOW — bring up interfaces & start camerasplit.service  [Recommended if UDM DHCP pool is already clear]",
+		"Stage for UDM cutover — install & enable systemd service WITHOUT starting MacVLAN yet (finish UDM DHCP/VLAN changes first)",
+		"Save config only (I will start camerasplit manually later)",
+	}, 1)
+	if err != nil {
+		return
+	}
+
+	switch cutoverChoice {
+	case 1:
+		if cfg.NeedsNetworkSetup() {
 			if err := w.opts.SetupNetFn(cfg); err != nil {
 				fmt.Fprintf(w.opts.Out, "%s Linux network setup failed: %v\n", w.red("✗"), err)
 			} else {
-				fmt.Fprintf(w.opts.Out, "%s Native Linux interfaces & routes configured.\n", w.green("✓"))
+				fmt.Fprintf(w.opts.Out, "%s Native Linux interfaces & routes configured (SSH session preserved).\n", w.green("✓"))
 			}
 		}
-	}
-
-	installSvc, err := w.promptYesNo("Install, enable, and start the camerasplit systemd service now?", true)
-	if err == nil && installSvc {
 		if err := w.opts.InstallSvcFn(w.opts.BinaryPath, w.opts.ConfigPath, cfg.NeedsNetworkSetup()); err != nil {
 			fmt.Fprintf(w.opts.Out, "%s systemd install failed: %v\n", w.red("✗"), err)
 		} else {
@@ -1011,6 +1107,24 @@ func (w *Wizard) offerSystemApply(cfg *config.Config) {
 			fmt.Fprintln(w.opts.Out, "  View live logs     : journalctl -u camerasplit -f")
 			fmt.Fprintln(w.opts.Out, "  Re-run wizard      : sudo camerasplit setup")
 		}
+	case 2:
+		if err := w.opts.StageSvcFn(w.opts.BinaryPath, w.opts.ConfigPath, cfg.NeedsNetworkSetup()); err != nil {
+			fmt.Fprintf(w.opts.Out, "%s systemd staging failed: %v\n", w.red("✗"), err)
+		} else {
+			fmt.Fprintf(w.opts.Out, "%s camerasplit.service is installed & enabled (NOT started yet).\n\n", w.green("✓"))
+			fmt.Fprintln(w.opts.Out, w.bold("Finish these UDM steps, then flip the switch:"))
+			fmt.Fprintf(w.opts.Out, "  1. Reserve Fixed IP %s for this box in UniFi Network.\n", w.opts.PrimaryIP())
+			if cfg.Network.Mode == config.NetworkModeMacVLAN && len(cfg.Channels) > 0 {
+				fmt.Fprintf(w.opts.Out, "  2. Shrink UDM DHCP range so %s - %s is outside DHCP.\n",
+					cfg.Channels[0].BindIP, cfg.Channels[len(cfg.Channels)-1].BindIP)
+			}
+			if cfg.Network.VLANID > 0 {
+				fmt.Fprintf(w.opts.Out, "  3. On this box's UDM switch port, keep Native VLAN untagged and tag VLAN %d.\n", cfg.Network.VLANID)
+			}
+			fmt.Fprintf(w.opts.Out, "  4. Start CameraSplit:  %s\n", w.cyan("sudo systemctl start camerasplit"))
+		}
+	case 3:
+		fmt.Fprintf(w.opts.Out, "Config saved. Start anytime with: sudo %s serve --config %s\n", w.opts.BinaryPath, w.opts.ConfigPath)
 	}
 }
 
