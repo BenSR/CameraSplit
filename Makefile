@@ -1,5 +1,5 @@
 APP := camerasplit
-VERSION := 1.5.2
+VERSION := 1.5.3
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
 .PHONY: build build-linux-amd64 test test-race lint clean run

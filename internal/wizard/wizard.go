@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"time"
@@ -109,7 +110,10 @@ func New(opts Options) *Wizard {
 		opts.SetupDVRPortFn = network.ApplyDVRPortOnly
 	}
 	if opts.BootstrapDVRDHCPFn == nil {
-		opts.BootstrapDVRDHCPFn = bootstrapDVRDHCP
+		out := opts.Out
+		opts.BootstrapDVRDHCPFn = func(ctx context.Context, cfg *config.Config) (bool, string, error) {
+			return bootstrapDVRDHCP(ctx, cfg, out)
+		}
 	}
 	if opts.ProbeDVRFn == nil {
 		opts.ProbeDVRFn = probeDVRTCP
@@ -712,8 +716,10 @@ func (w *Wizard) configurePreSetupDVRPort(ctx context.Context, cfg *config.Confi
 			w.green("✓"), cfg.Network.DVRPort.EffectiveInterface(), cfg.Network.DVRPort.LocalCIDR)
 
 		if cfg.Network.DVRPort.DHCP {
-			fmt.Fprintf(w.opts.Out, "  Waiting up to 12s for Hikvision DVR on %s to lease %s via isolated DHCP...\n",
+			fmt.Fprintf(w.opts.Out, "  Waiting up to 5m for Hikvision DVR on %s to lease %s via isolated DHCP...\n",
 				cfg.Network.DVRPort.EffectiveInterface(), w.cyan(cfg.DVR.Host))
+			fmt.Fprintf(w.opts.Out, "  %s Unplug & replug the DVR Ethernet cable (or reboot the DVR) to trigger an immediate lease, or press %s to skip.\n",
+				w.dim("Tip:"), w.bold("Ctrl+C"))
 			leased, clientMAC, derr := w.opts.BootstrapDVRDHCPFn(ctx, cfg)
 			if derr != nil {
 				fmt.Fprintf(w.opts.Out, "  %s Temporary DHCP bootstrap failed: %v\n", w.yellow("!"), derr)
@@ -722,7 +728,7 @@ func (w *Wizard) configurePreSetupDVRPort(ctx context.Context, cfg *config.Confi
 				fmt.Fprintf(w.opts.Out, "  %s Hikvision DVR leased %s (MAC %s) — ready for live discovery!\n",
 					w.green("✓"), w.cyan(cfg.DVR.Host), clientMAC)
 			} else {
-				fmt.Fprintf(w.opts.Out, "  %s No DHCP request received from DVR within 12s — will skip DVR login until camerasplit starts.\n",
+				fmt.Fprintf(w.opts.Out, "  %s Skipped waiting for DVR DHCP lease — will skip DVR login until camerasplit starts.\n",
 					w.yellow("!"))
 				w.dvrUnreachable = true
 			}
@@ -1555,8 +1561,8 @@ func probeDVRTCP(ctx context.Context, host string, httpPort int) error {
 
 // bootstrapDVRDHCP runs CameraSplit's isolated SO_BINDTODEVICE DHCPv4 server briefly during Step 2
 // so a directly-attached Hikvision DVR with DHCP enabled receives its IP (e.g. 10.72.16.10) immediately
-// before Step 3 runs live ISAPI auto-discovery.
-func bootstrapDVRDHCP(ctx context.Context, cfg *config.Config) (bool, string, error) {
+// before Step 3 runs live ISAPI auto-discovery. Waits up to 5 minutes or until Ctrl+C is pressed.
+func bootstrapDVRDHCP(ctx context.Context, cfg *config.Config, out io.Writer) (bool, string, error) {
 	// If the DVR already holds its lease from an earlier run, skip waiting immediately.
 	if probeDVRTCP(ctx, cfg.DVR.Host, cfg.DVR.HTTPPort) == nil {
 		return true, "already online", nil
@@ -1583,7 +1589,10 @@ func bootstrapDVRDHCP(ctx context.Context, cfg *config.Config) (bool, string, er
 		return false, "", err
 	}
 
-	dhcpCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	const maxWait = 5 * time.Minute
+	sigCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt)
+	defer stopSig()
+	dhcpCtx, cancel := context.WithTimeout(sigCtx, maxWait)
 	defer cancel()
 
 	if err := dhcpSrv.Start(dhcpCtx); err != nil {
@@ -1591,16 +1600,35 @@ func bootstrapDVRDHCP(ctx context.Context, cfg *config.Config) (bool, string, er
 	}
 	defer dhcpSrv.Stop()
 
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
+	started := time.Now()
+	pollTicker := time.NewTicker(250 * time.Millisecond)
+	defer pollTicker.Stop()
+	statusTicker := time.NewTicker(5 * time.Second)
+	defer statusTicker.Stop()
+	printedStatus := false
+
+	clearStatusLine := func() {
+		if printedStatus && out != nil {
+			fmt.Fprintln(out)
+		}
+	}
 
 	for {
 		select {
 		case <-dhcpCtx.Done():
+			clearStatusLine()
 			return false, "", nil
-		case <-ticker.C:
+		case <-statusTicker.C:
+			if out != nil {
+				elapsed := time.Since(started).Round(time.Second)
+				fmt.Fprintf(out, "\r  Still listening on %s for DVR DHCP request... (%s / 5m0s — Ctrl+C to skip)   ",
+					dp.EffectiveInterface(), elapsed)
+				printedStatus = true
+			}
+		case <-pollTicker.C:
 			st := dhcpSrv.Stats()
 			if st.LeasesServed > 0 {
+				clearStatusLine()
 				// Give the DVR's TCP/IP stack a brief moment to apply the newly ACKed IP.
 				time.Sleep(600 * time.Millisecond)
 				return true, st.LastClientMAC, nil
