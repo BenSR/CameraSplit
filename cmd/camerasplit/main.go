@@ -21,7 +21,7 @@ import (
 	"github.com/BenSR/CameraSplit/internal/wizard"
 )
 
-var version = "1.5.4"
+var version = "1.5.5"
 
 func main() {
 	if len(os.Args) < 2 {

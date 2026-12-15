@@ -81,11 +81,15 @@ func (id CameraIdentity) snapshotURI(profileToken string) string {
 
 func (id CameraIdentity) scopes() []string {
 	cleanMAC := strings.ToUpper(strings.ReplaceAll(id.Channel.MAC, ":", ""))
+	model := strings.TrimSpace(id.Model)
+	if model == "" {
+		model = config.DefaultModel
+	}
 	return []string{
 		"onvif://www.onvif.org/type/video_encoder",
 		"onvif://www.onvif.org/Profile/Streaming",
-		"onvif://www.onvif.org/hardware/" + url.PathEscape(id.Model),
-		"onvif://www.onvif.org/name/" + url.PathEscape(id.Channel.Name),
+		"onvif://www.onvif.org/hardware/" + url.PathEscape(model),
+		"onvif://www.onvif.org/name/" + url.PathEscape(model),
 		"onvif://www.onvif.org/MAC/" + cleanMAC,
 	}
 }
@@ -141,7 +145,10 @@ func renderGetSystemDateAndTime(now time.Time) string {
 }
 
 func renderGetDeviceInformation(id CameraIdentity) string {
-	model := fmt.Sprintf("%s-CH%02d", id.Model, id.Channel.ID)
+	model := strings.TrimSpace(id.Model)
+	if model == "" {
+		model = config.DefaultModel
+	}
 	return wrapSOAP(fmt.Sprintf(
 		`<tds:GetDeviceInformationResponse>`+
 			`<tds:Manufacturer>%s</tds:Manufacturer>`+

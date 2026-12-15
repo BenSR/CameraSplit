@@ -132,12 +132,22 @@ func TestONVIFServerUniFiProtectFlow(t *testing.T) {
 		t.Fatalf("snapshot response unexpected: %d %s", resp.StatusCode, resp.Header.Get("Content-Type"))
 	}
 
-	// 8. WS-Discovery ProbeMatch fits well under 1232-byte IPv6/IPv4 safe UDP MTU
+	// 8. GetDeviceInformation reports clean DVR Model (not channel name or -CHxx) while SerialNumber stays unique
+	code, body = soapPost(t, base+"/onvif/device_service",
+		`<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">`+hdr+`<s:Body><tds:GetDeviceInformation xmlns:tds="http://www.onvif.org/ver10/device/wsdl"/></s:Body></s:Envelope>`)
+	if code != 200 || !strings.Contains(body, "<tds:Model>DS-7216HUHI-K2</tds:Model>") || !strings.Contains(body, "<tds:SerialNumber>DS7216-CH05</tds:SerialNumber>") {
+		t.Fatalf("GetDeviceInformation model/serial unexpected: %d %s", code, body)
+	}
+
+	// 9. WS-Discovery ProbeMatch fits well under 1232-byte IPv6/IPv4 safe UDP MTU and reports clean model in name/ scope
 	pm := BuildProbeMatch(id, "urn:uuid:11111111-2222-3333-4444-555555555555")
 	if len(pm) > 1232 {
 		t.Errorf("ProbeMatch datagram too large (%d bytes > 1232)", len(pm))
 	}
 	if !strings.Contains(string(pm), id.Channel.UUID) || !strings.Contains(string(pm), id.deviceServiceURL()) {
 		t.Errorf("ProbeMatch missing UUID or XAddr: %s", string(pm))
+	}
+	if !strings.Contains(string(pm), "onvif://www.onvif.org/name/DS-7216HUHI-K2") || strings.Contains(string(pm), "Side%20Alley") {
+		t.Errorf("ProbeMatch name/ scope should use DVR model, not per-channel name: %s", string(pm))
 	}
 }
