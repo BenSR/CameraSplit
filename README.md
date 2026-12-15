@@ -50,7 +50,19 @@ UniFi Protect's third-party ONVIF support only adopts **one camera (1 HQ + 1 LQ 
 
 ## Quick Start (Bare-Metal x86_64 Linux)
 
-### 1. Build the Native Static Binary
+### 1. Download Prebuilt Binary (No Go Toolchain Needed)
+
+Grab the latest release tarball directly on your x86_64 Linux box (DietPi / Ubuntu / Debian):
+
+```bash
+curl -fL "https://github.com/BenSR/CameraSplit/releases/latest/download/camerasplit-linux-amd64" -o camerasplit
+chmod +x camerasplit
+```
+
+Or download the full release bundle (includes `bin/camerasplit`, `scripts/install.sh`, and example configs) from [GitHub Releases](https://github.com/BenSR/CameraSplit/releases).
+
+<details>
+<summary>Or build from source</summary>
 
 ```bash
 git clone https://github.com/BenSR/CameraSplit.git
@@ -58,7 +70,9 @@ cd CameraSplit
 make build
 ```
 
-The standalone binary is produced at `./bin/camerasplit` (~9 MB, zero runtime dependencies, embedded Web UI).
+The standalone binary is produced at `./bin/camerasplit` (~7.6 MB, zero runtime dependencies, embedded Web UI).
+
+</details>
 
 ### 2. Choose Your Networking Mode
 

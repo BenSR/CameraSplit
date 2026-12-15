@@ -1,0 +1,135 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Bare-Metal Linux Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Resolve Version Tag
+        id: meta
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Run Vet & Race Tests
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build Static Native Binaries & Bundle
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p dist
+
+          # Primary target: dedicated bare-metal Linux x86_64
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath \
+            -ldflags="-s -w -X main.version=${VERSION}" \
+            -o dist/camerasplit-linux-amd64 ./cmd/camerasplit
+
+          # Bonus target: Linux ARM64
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath \
+            -ldflags="-s -w -X main.version=${VERSION}" \
+            -o dist/camerasplit-linux-arm64 ./cmd/camerasplit
+
+          # Full bare-metal install bundle tarball for x86_64 (binary + install.sh + example configs + README)
+          STAGE="dist/camerasplit_${VERSION}_linux_amd64"
+          mkdir -p "${STAGE}/bin" "${STAGE}/configs" "${STAGE}/scripts"
+          cp dist/camerasplit-linux-amd64 "${STAGE}/bin/camerasplit"
+          chmod +x "${STAGE}/bin/camerasplit"
+          cp scripts/install.sh "${STAGE}/scripts/install.sh"
+          chmod +x "${STAGE}/scripts/install.sh"
+          cp configs/*.yaml "${STAGE}/configs/"
+          cp README.md "${STAGE}/README.md"
+          tar -C dist -czf "dist/camerasplit_${VERSION}_linux_amd64.tar.gz" "camerasplit_${VERSION}_linux_amd64"
+          rm -rf "${STAGE}"
+
+          (cd dist && sha256sum camerasplit-linux-amd64 camerasplit-linux-arm64 "camerasplit_${VERSION}_linux_amd64.tar.gz" > checksums.txt)
+          ls -lh dist/
+
+      - name: Create or Update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          cat <<'EOF' > dist/RELEASE_NOTES.md
+          ## CameraSplit __TAG__ — Hikvision DS-7216HUHI-K2 to UniFi Protect Virtual ONVIF Splitter
+
+          Native bare-metal Linux static binaries (no Docker required).
+
+          ### Quick Install on Your Linux x86_64 Box (DietPi / Ubuntu / Debian)
+          ```bash
+          curl -fL "https://github.com/__REPO__/releases/download/__TAG__/camerasplit___VERSION___linux_amd64.tar.gz" -o camerasplit.tar.gz
+          tar -xzf camerasplit.tar.gz
+          cd camerasplit___VERSION___linux_amd64
+
+          # Auto-discover your 16 DS-7216HUHI-K2 channels and generate config (MacVLAN mode):
+          ./bin/camerasplit init \
+            --dvr-host <DVR_IP> --dvr-user admin --dvr-pass '<DVR_PASS>' --discover \
+            --mode macvlan --iface eno1 --subnet 192.168.1.0/24 --gateway 192.168.1.1 --ip-start 192.168.1.201 \
+            --out camerasplit.yaml
+
+          # Install and enable native systemd service:
+          sudo ./scripts/install.sh ./camerasplit.yaml
+          sudo systemctl start camerasplit
+          ```
+
+          ### Included Assets
+          - `camerasplit-linux-amd64` — Standalone static Linux x86_64 binary (embedded Web UI included)
+          - `camerasplit___VERSION___linux_amd64.tar.gz` — Full bare-metal bundle (binary + `scripts/install.sh` + example configs + README)
+          - `camerasplit-linux-arm64` — Standalone static Linux ARM64 binary
+          - `checksums.txt` — SHA-256 checksums
+          EOF
+
+          sed -i \
+            -e "s|__TAG__|${TAG}|g" \
+            -e "s|__VERSION__|${VERSION}|g" \
+            -e "s|__REPO__|${GITHUB_REPOSITORY}|g" \
+            dist/RELEASE_NOTES.md
+
+          ASSETS=(
+            dist/camerasplit-linux-amd64
+            dist/camerasplit-linux-arm64
+            "dist/camerasplit_${VERSION}_linux_amd64.tar.gz"
+            dist/checksums.txt
+          )
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+            gh release edit "${TAG}" --title "CameraSplit ${TAG}" --notes-file dist/RELEASE_NOTES.md
+          else
+            gh release create "${TAG}" "${ASSETS[@]}" \
+              --title "CameraSplit ${TAG}" \
+              --notes-file dist/RELEASE_NOTES.md \
+              --target "${GITHUB_SHA}"
+          fi

@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-build:
+    name: Vet, Race Tests & Linux x86_64 Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test with Race Detector
+        run: go test -race -count=1 ./...
+
+      - name: Build static Linux x86_64 binary
+        run: |
+          mkdir -p bin
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/camerasplit-linux-amd64 ./cmd/camerasplit
+          file bin/camerasplit-linux-amd64
+          ./bin/camerasplit-linux-amd64 version
+          ./bin/camerasplit-linux-amd64 validate --config configs/camerasplit.macvlan.example.yaml
+          ./bin/camerasplit-linux-amd64 validate --config configs/camerasplit.multiport.example.yaml
