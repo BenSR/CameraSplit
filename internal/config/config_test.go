@@ -105,3 +105,52 @@ func TestValidationCatchesDuplicatesAndConflicts(t *testing.T) {
 		t.Errorf("expected sequential bind_ip 192.168.1.204, got %s", cfg3.Channels[3].BindIP)
 	}
 }
+
+func TestDVRPortAndVLANValidation(t *testing.T) {
+	cfg := DefaultDS7216Config("10.72.16.10", "admin", "pw", 4)
+	cfg.Network.Interface = "enp1s0"
+	cfg.Network.VLANID = 20
+	cfg.Network.DVRPort = DVRPortConfig{
+		Enabled:        true,
+		Interface:      "enp2s0",
+		VLANID:         50,
+		LocalCIDR:      "10.72.16.1/24",
+		DHCP:           true,
+		WebProxyListen: ":8091",
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid dual-NIC VLAN config, got: %v", err)
+	}
+	if cfg.Network.EffectiveUplinkInterface() != "enp1s0.20" {
+		t.Errorf("uplink effective = %s", cfg.Network.EffectiveUplinkInterface())
+	}
+	if cfg.Network.DVRPort.EffectiveInterface() != "enp2s0.50" {
+		t.Errorf("dvr effective = %s", cfg.Network.DVRPort.EffectiveInterface())
+	}
+
+	// Same NIC without different VLAN must fail
+	bad := DefaultDS7216Config("10.72.16.10", "admin", "pw", 2)
+	bad.Network.Interface = "enp1s0"
+	bad.Network.DVRPort = DVRPortConfig{
+		Enabled:   true,
+		Interface: "enp1s0",
+		LocalCIDR: "10.72.16.1/24",
+	}
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "cannot be identical") {
+		t.Errorf("expected identical interface error, got: %v", err)
+	}
+
+	// DHCP with DVR host outside subnet must fail
+	badDHCP := DefaultDS7216Config("192.168.1.64", "admin", "pw", 2)
+	badDHCP.Network.Interface = "enp1s0"
+	badDHCP.Network.DVRPort = DVRPortConfig{
+		Enabled:   true,
+		Interface: "enp2s0",
+		LocalCIDR: "10.72.16.1/24",
+		DHCP:      true,
+	}
+	if err := badDHCP.Validate(); err == nil || !strings.Contains(err.Error(), "outside") {
+		t.Errorf("expected subnet mismatch error, got: %v", err)
+	}
+}
+

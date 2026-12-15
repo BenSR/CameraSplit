@@ -142,7 +142,20 @@ Uses your x86 box's single IP address and exposes the 16 virtual cameras on ONVI
 
 In UniFi Protect, use **Advanced Adoption** and add `<x86-box-ip>:8001` through `<x86-box-ip>:8016`.
 
-### 3. Install as a Permanent `systemd` Service
+### 3. Dedicated DVR Proxy Port (Multi-NIC Isolation — Single Uplink to UDM)
+
+If your Linux box has multiple NICs (e.g., a 4-NIC mini-PC/server) and you only have a single Ethernet uplink to your UniFi UDM, you can dedicate a second NIC directly to the Hikvision DS-7216HUHI-K2:
+
+- **NIC 1 (Uplink, e.g. `enp1s0` or `enp1s0.20`)** → plugs into your UDM / UniFi Protect switch (optionally on its own 802.1Q VLAN).
+- **NIC 2 (DVR Proxy Port, e.g. `enp2s0` or `enp2s0.50`)** → plugs straight into the Hikvision DS-7216HUHI-K2 with a standard Ethernet patch cable (isolated from your LAN and internet).
+- **Zero-headache Hikvision IP handling:**
+  - **Built-in isolated DHCP server** (`dhcp: true`, bound strictly via `SO_BINDTODEVICE` so it can never leak onto your UDM LAN) hands the DVR `10.72.16.10` automatically, **or**
+  - **Conflict-free `/32` host route** (`host_route_only: true`) lets you leave the Hikvision on its hardcoded IP (even `192.168.1.64` or `192.0.0.64`) with zero overlap against your UDM's subnet!
+- **DVR Admin Web UI Reverse Proxy (`:8091`):** Reach the isolated Hikvision web interface from your UDM LAN at `http://<x86-ip>:8091` (or click **Open DVR Admin UI** in the CameraSplit dashboard) to change H.264 settings without moving cables.
+
+Just run `sudo camerasplit setup` and select **Dedicated NIC on this multi-NIC box** — the wizard automatically detects which spare NIC has a live cable (`LINK UP`) plugged in. See also [configs/camerasplit.dualnic-dvrport.example.yaml](configs/camerasplit.dualnic-dvrport.example.yaml).
+
+### 4. Install as a Permanent `systemd` Service
 
 ```bash
 sudo ./scripts/install.sh ./camerasplit.yaml

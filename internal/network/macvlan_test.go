@@ -66,7 +66,61 @@ func TestMacVLANSpecsAndScripts(t *testing.T) {
 	unit := GenerateSystemdUnit("/usr/local/bin/camerasplit", "/etc/camerasplit/camerasplit.yaml", true)
 	if !strings.Contains(unit, "ExecStartPre=/usr/local/bin/camerasplit net setup") ||
 		!strings.Contains(unit, "ExecStart=/usr/local/bin/camerasplit serve") ||
-		!strings.Contains(unit, "CAP_NET_ADMIN") {
+		!strings.Contains(unit, "CAP_NET_ADMIN") ||
+		!strings.Contains(unit, "CAP_NET_RAW") {
 		t.Errorf("systemd unit unexpected: %s", unit)
 	}
 }
+
+func TestDualNICDVRPortAndVLANScript(t *testing.T) {
+	cfg := config.DefaultDS7216Config("192.168.1.64", "admin", "pw", 4)
+	cfg.Network.Mode = config.NetworkModeMacVLAN
+	cfg.Network.Interface = "enp1s0"
+	cfg.Network.VLANID = 20
+	cfg.Network.MacVLAN = config.MacVLANConfig{
+		Subnet:  "192.168.20.0/24",
+		Gateway: "192.168.20.1",
+		IPStart: "192.168.20.201",
+	}
+	cfg.Network.DVRPort = config.DVRPortConfig{
+		Enabled:       true,
+		Interface:     "enp2s0",
+		VLANID:        50,
+		LocalCIDR:     "192.168.1.254/32",
+		HostRouteOnly: true,
+	}
+	for i := range cfg.Channels {
+		cfg.Channels[i].BindIP = ""
+		cfg.Channels[i].ONVIFPort = 8000
+		cfg.Channels[i].RTSPPort = 8554
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("config invalid: %v", err)
+	}
+
+	script, err := GenerateSetupScript(cfg)
+	if err != nil {
+		t.Fatalf("GenerateSetupScript failed: %v", err)
+	}
+	for _, want := range []string{
+		"modprobe 8021q",
+		"ip link add link enp2s0 name enp2s0.50 type vlan id 50",
+		"sysctl -w net.ipv4.conf.enp2s0/50.arp_ignore=1",
+		"ip addr replace 192.168.1.254/32 dev enp2s0.50",
+		"ip route replace 192.168.1.64/32 dev enp2s0.50 src 192.168.1.254",
+		"ip link add link enp1s0 name enp1s0.20 type vlan id 20",
+		"ip link add cs_cam01 link enp1s0.20 address 02:c5:72:16:00:01 type macvlan mode bridge",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("setup script missing %q\nGot:\n%s", want, script)
+		}
+	}
+
+	teardown := GenerateTeardownScript(cfg)
+	if !strings.Contains(teardown, "ip route del 192.168.1.64/32 dev enp2s0.50") ||
+		!strings.Contains(teardown, "ip link del enp2s0.50") {
+		t.Errorf("teardown script missing DVR VLAN/host-route cleanup: %s", teardown)
+	}
+}
+

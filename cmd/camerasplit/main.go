@@ -21,7 +21,7 @@ import (
 	"github.com/BenSR/CameraSplit/internal/wizard"
 )
 
-var version = "1.1.0"
+var version = "1.2.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -205,8 +205,15 @@ func printStartupSummary(mgr *manager.Manager, webSrv *web.Server) {
 	if webSrv != nil {
 		fmt.Printf("Web Dashboard : http://%s%s\n", st.AdvertiseIP, portSuffix(webSrv.Addr()))
 	}
-	fmt.Printf("Upstream DVR  : %s (Motion Bridge: %v, WS-Discovery: %v)\n\n",
+	fmt.Printf("Upstream DVR  : %s (Motion Bridge: %v, WS-Discovery: %v)\n",
 		st.DVRHost, st.AlertStreamOn, st.WSDiscoveryOn)
+	if st.DVRPort.Enabled {
+		fmt.Printf("DVR Proxy Port: %s (%s, DHCP=%v)\n", st.DVRPort.Interface, st.DVRPort.LocalCIDR, st.DVRPort.DHCP.Running)
+		if st.DVRPort.WebProxyURL != "" {
+			fmt.Printf("DVR Admin UI  : %s\n", st.DVRPort.WebProxyURL)
+		}
+	}
+	fmt.Println()
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "CH\tNAME\tSTATUS\tUNIFI ADOPT (IP:PORT)\tVIRTUAL MAC\tMAIN RTSP")
@@ -402,7 +409,7 @@ func runNet(args []string) error {
 		_ = tw.Flush()
 		return nil
 	case "systemd":
-		fmt.Print(network.GenerateSystemdUnit(*binPath, *cfgPath, cfg.Network.Mode == config.NetworkModeMacVLAN))
+		fmt.Print(network.GenerateSystemdUnit(*binPath, *cfgPath, cfg.NeedsNetworkSetup()))
 		return nil
 	default:
 		return fmt.Errorf("unknown net subcommand %q (expected setup, teardown, script, status, or systemd)", sub)

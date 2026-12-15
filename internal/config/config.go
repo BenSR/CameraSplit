@@ -55,13 +55,58 @@ type DVRConfig struct {
 	MotionEvents bool   `yaml:"motion_events" json:"motion_events"`
 }
 
-// NetworkConfig defines how virtual ONVIF cameras are exposed on the LAN.
+// NetworkConfig defines how virtual ONVIF cameras are exposed on the LAN
+// and optionally configures a dedicated physical NIC / VLAN for the Hikvision DVR.
 type NetworkConfig struct {
 	Mode        string        `yaml:"mode" json:"mode"`
 	Interface   string        `yaml:"interface" json:"interface"`
+	VLANID      int           `yaml:"vlan_id,omitempty" json:"vlan_id,omitempty"`
 	AdvertiseIP string        `yaml:"advertise_ip" json:"advertise_ip"`
 	WSDiscovery bool          `yaml:"ws_discovery" json:"ws_discovery"`
 	MacVLAN     MacVLANConfig `yaml:"macvlan,omitempty" json:"macvlan,omitempty"`
+	DVRPort     DVRPortConfig `yaml:"dvr_port,omitempty" json:"dvr_port,omitempty"`
+}
+
+// DVRPortConfig dedicates one physical NIC (and optional 802.1Q VLAN) on a multi-NIC server
+// as an isolated proxy port directly connected to the Hikvision DVR.
+type DVRPortConfig struct {
+	Enabled        bool   `yaml:"enabled" json:"enabled"`
+	Interface      string `yaml:"interface,omitempty" json:"interface,omitempty"`
+	VLANID         int    `yaml:"vlan_id,omitempty" json:"vlan_id,omitempty"`
+	LocalCIDR      string `yaml:"local_cidr,omitempty" json:"local_cidr,omitempty"`
+	HostRouteOnly  bool   `yaml:"host_route_only,omitempty" json:"host_route_only,omitempty"`
+	DHCP           bool   `yaml:"dhcp,omitempty" json:"dhcp,omitempty"`
+	WebProxyListen string `yaml:"web_proxy_listen,omitempty" json:"web_proxy_listen,omitempty"`
+	SDKProxyListen string `yaml:"sdk_proxy_listen,omitempty" json:"sdk_proxy_listen,omitempty"`
+}
+
+// EffectiveUplinkInterface returns the uplink NIC name (with .<vlan> suffix when VLANID > 0).
+func (n NetworkConfig) EffectiveUplinkInterface() string {
+	iface := strings.TrimSpace(n.Interface)
+	if iface == "" {
+		return ""
+	}
+	if n.VLANID > 0 {
+		return fmt.Sprintf("%s.%d", iface, n.VLANID)
+	}
+	return iface
+}
+
+// EffectiveDVRInterface returns the DVR proxy port NIC name (with .<vlan> suffix when VLANID > 0).
+func (d DVRPortConfig) EffectiveInterface() string {
+	iface := strings.TrimSpace(d.Interface)
+	if iface == "" {
+		return ""
+	}
+	if d.VLANID > 0 {
+		return fmt.Sprintf("%s.%d", iface, d.VLANID)
+	}
+	return iface
+}
+
+// NeedsNetworkSetup returns true when Linux ip/sysctl network setup is required before serving.
+func (c *Config) NeedsNetworkSetup() bool {
+	return c.Network.Mode == NetworkModeMacVLAN || c.Network.VLANID > 0 || c.Network.DVRPort.Enabled
 }
 
 // MacVLANConfig configures dedicated L2 MacVLAN interfaces for each virtual camera.
@@ -376,6 +421,9 @@ func (c *Config) ApplyDefaults() {
 	if c.Web.Listen == "" {
 		c.Web.Listen = DefaultWebListen
 	}
+	if c.Network.DVRPort.Enabled && strings.TrimSpace(c.Network.DVRPort.LocalCIDR) == "" {
+		c.Network.DVRPort.LocalCIDR = "10.72.16.1/24"
+	}
 
 	// Auto-populate sequential MacVLAN IPs if ip_start is given and bind_ip is empty.
 	var baseIP net.IP
@@ -509,6 +557,43 @@ func (c *Config) Validate() error {
 	case NetworkModeMultiPort, NetworkModeMacVLAN, NetworkModeStaticIPs:
 	default:
 		return fmt.Errorf("unsupported network.mode %q (expected multiport, macvlan, or static_ips)", c.Network.Mode)
+	}
+
+	if c.Network.VLANID < 0 || c.Network.VLANID > 4094 {
+		return fmt.Errorf("network.vlan_id %d out of range (0 or 1..4094)", c.Network.VLANID)
+	}
+	if c.Network.VLANID > 0 && strings.TrimSpace(c.Network.Interface) == "" {
+		return errors.New("network.interface is required when network.vlan_id is set")
+	}
+
+	if c.Network.DVRPort.Enabled {
+		dp := c.Network.DVRPort
+		if strings.TrimSpace(dp.Interface) == "" {
+			return errors.New("network.dvr_port.interface is required when dvr_port is enabled")
+		}
+		if dp.VLANID < 0 || dp.VLANID > 4094 {
+			return fmt.Errorf("network.dvr_port.vlan_id %d out of range (0 or 1..4094)", dp.VLANID)
+		}
+		if c.Network.Interface != "" && dp.EffectiveInterface() == c.Network.EffectiveUplinkInterface() {
+			return fmt.Errorf("dvr_port interface %q cannot be identical to uplink interface %q (use a separate physical NIC or a different VLAN ID)",
+				dp.EffectiveInterface(), c.Network.EffectiveUplinkInterface())
+		}
+		localIP, localNet, err := net.ParseCIDR(strings.TrimSpace(dp.LocalCIDR))
+		if err != nil || localIP.To4() == nil {
+			return fmt.Errorf("network.dvr_port.local_cidr %q must be a valid IPv4 CIDR (e.g. 10.72.16.1/24)", dp.LocalCIDR)
+		}
+		if dp.DHCP {
+			dvrIP := net.ParseIP(strings.TrimSpace(c.DVR.Host)).To4()
+			if dvrIP == nil {
+				return fmt.Errorf("dvr.host %q must be an IPv4 address when dvr_port.dhcp is enabled", c.DVR.Host)
+			}
+			if !localNet.Contains(dvrIP) {
+				return fmt.Errorf("dvr.host %s is outside dvr_port.local_cidr subnet %s", dvrIP.String(), localNet.String())
+			}
+			if dvrIP.Equal(localIP.To4()) {
+				return fmt.Errorf("dvr.host %s cannot equal dvr_port.local_cidr IP %s", dvrIP.String(), localIP.To4().String())
+			}
+		}
 	}
 
 	switch c.ONVIF.AuthMode {

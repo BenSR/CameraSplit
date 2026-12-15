@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/BenSR/CameraSplit/internal/config"
+	"github.com/BenSR/CameraSplit/internal/dvrport"
 	"github.com/BenSR/CameraSplit/internal/hikvision"
 	"github.com/BenSR/CameraSplit/internal/network"
 	"github.com/BenSR/CameraSplit/internal/onvif"
@@ -57,31 +58,46 @@ type CameraStatus struct {
 	SnapshotStats snapshot.Stats       `json:"snapshot_stats"`
 }
 
+// DVRPortStatus exposes telemetry for the optional dedicated DVR proxy port NIC.
+type DVRPortStatus struct {
+	Enabled         bool              `json:"enabled"`
+	Interface       string            `json:"interface,omitempty"`
+	VLANID          int               `json:"vlan_id,omitempty"`
+	LocalCIDR       string            `json:"local_cidr,omitempty"`
+	HostRouteOnly   bool              `json:"host_route_only,omitempty"`
+	DHCP            dvrport.DHCPStats `json:"dhcp,omitempty"`
+	WebProxyURL     string            `json:"web_proxy_url,omitempty"`
+	WebProxyReqs    int64             `json:"web_proxy_requests,omitempty"`
+	SDKProxyAddr    string            `json:"sdk_proxy_addr,omitempty"`
+}
+
 // SystemStatus is the complete live telemetry payload returned to the Web UI and CLI.
 type SystemStatus struct {
-	Version          string         `json:"version"`
-	StartedAt        time.Time      `json:"started_at"`
-	UptimeSeconds    int64          `json:"uptime_seconds"`
-	HostOS           string         `json:"host_os"`
-	HostArch         string         `json:"host_arch"`
-	NumCPU           int            `json:"num_cpu"`
-	GoRoutines       int            `json:"goroutines"`
-	MemoryAllocMB    float64        `json:"memory_alloc_mb"`
-	DVRHost          string         `json:"dvr_host"`
-	DVRModel         string         `json:"dvr_model"`
-	NetworkMode      string         `json:"network_mode"`
-	AdvertiseIP      string         `json:"advertise_ip"`
-	WSDiscoveryOn    bool           `json:"ws_discovery_enabled"`
-	WSDProbesSeen    int64          `json:"ws_discovery_probes"`
-	WSDRepliesSent   int64          `json:"ws_discovery_replies"`
-	AlertStreamOn    bool           `json:"alert_stream_enabled"`
-	AlertConnected   bool           `json:"alert_stream_connected"`
-	AlertEventsTotal int64          `json:"alert_events_total"`
-	EnabledChannels  int            `json:"enabled_channels"`
-	RunningChannels  int            `json:"running_channels"`
-	ActiveStreams    int64          `json:"active_streams"`
-	TotalBytesFromDVR int64         `json:"total_bytes_from_dvr"`
-	Cameras          []CameraStatus `json:"cameras"`
+	Version           string         `json:"version"`
+	StartedAt         time.Time      `json:"started_at"`
+	UptimeSeconds     int64          `json:"uptime_seconds"`
+	HostOS            string         `json:"host_os"`
+	HostArch          string         `json:"host_arch"`
+	NumCPU            int            `json:"num_cpu"`
+	GoRoutines        int            `json:"goroutines"`
+	MemoryAllocMB     float64        `json:"memory_alloc_mb"`
+	DVRHost           string         `json:"dvr_host"`
+	DVRModel          string         `json:"dvr_model"`
+	NetworkMode       string         `json:"network_mode"`
+	UplinkInterface   string         `json:"uplink_interface,omitempty"`
+	AdvertiseIP       string         `json:"advertise_ip"`
+	WSDiscoveryOn     bool           `json:"ws_discovery_enabled"`
+	WSDProbesSeen     int64          `json:"ws_discovery_probes"`
+	WSDRepliesSent    int64          `json:"ws_discovery_replies"`
+	AlertStreamOn     bool           `json:"alert_stream_enabled"`
+	AlertConnected    bool           `json:"alert_stream_connected"`
+	AlertEventsTotal  int64          `json:"alert_events_total"`
+	DVRPort           DVRPortStatus  `json:"dvr_port"`
+	EnabledChannels   int            `json:"enabled_channels"`
+	RunningChannels   int            `json:"running_channels"`
+	ActiveStreams     int64          `json:"active_streams"`
+	TotalBytesFromDVR int64          `json:"total_bytes_from_dvr"`
+	Cameras           []CameraStatus `json:"cameras"`
 }
 
 // DiagnosticCheck represents one step of an end-to-end channel diagnostic test.
@@ -101,7 +117,7 @@ type DiagnosticReport struct {
 }
 
 // Manager orchestrates all virtual ONVIF cameras, RTSP/snapshot proxies, WS-Discovery,
-// and the shared Hikvision ISAPI alertStream motion bridge.
+// the shared Hikvision ISAPI alertStream motion bridge, and optional dedicated DVR proxy port services.
 type Manager struct {
 	version    string
 	configPath string
@@ -113,6 +129,9 @@ type Manager struct {
 	cameras     map[int]*CameraInstance
 	wsd         *onvif.WSDiscoveryResponder
 	alertStream *hikvision.AlertStreamListener
+	dvrDHCP     *dvrport.DHCPServer
+	dvrWebProxy *dvrport.WebProxy
+	dvrSDKProxy *dvrport.TCPProxy
 	dvrClient   *hikvision.Client
 	runCtx      context.Context
 	runCancel   context.CancelFunc
@@ -253,14 +272,57 @@ func (m *Manager) startLocked(parentCtx context.Context) error {
 		m.cameras[ch.ID] = inst
 	}
 
-	// Start WS-Discovery multicast responder
+	// Start WS-Discovery multicast responder strictly on the UDM/UniFi uplink interface
 	if cfg.Network.WSDiscovery && len(wsdIdentities) > 0 {
-		wsd := onvif.NewWSDiscoveryResponder(cfg.Network.Interface, wsdIdentities, m.logger)
+		wsd := onvif.NewWSDiscoveryResponder(cfg.Network.EffectiveUplinkInterface(), wsdIdentities, m.logger)
 		if err := wsd.Start(ctx); err != nil {
 			m.logger.Warn("WS-Discovery UDP 3702 listener could not bind (manual adoption in UniFi Protect still works)", "error", err)
 		} else {
 			m.wsd = wsd
-			m.logger.Info("WS-Discovery responder active", "cameras", len(wsdIdentities))
+			m.logger.Info("WS-Discovery responder active", "cameras", len(wsdIdentities), "iface", cfg.Network.EffectiveUplinkInterface())
+		}
+	}
+
+	// Start dedicated DVR proxy port services (isolated DHCPv4 + Web UI reverse proxy + optional SDK proxy)
+	if cfg.Network.DVRPort.Enabled {
+		dp := cfg.Network.DVRPort
+		if dp.DHCP {
+			srvIP, subnet, parseErr := net.ParseCIDR(strings.TrimSpace(dp.LocalCIDR))
+			leaseIP := net.ParseIP(strings.TrimSpace(cfg.DVR.Host))
+			if parseErr == nil && srvIP != nil && leaseIP != nil {
+				dhcpSrv, err := dvrport.NewDHCPServer(dvrport.DHCPConfig{
+					Interface: dp.EffectiveInterface(),
+					ServerIP:  srvIP,
+					Subnet:    subnet,
+					LeaseIP:   leaseIP,
+				}, m.logger)
+				if err != nil {
+					m.logger.Warn("DVR-port DHCP configuration error", "error", err)
+				} else if err := dhcpSrv.Start(ctx); err != nil {
+					m.logger.Warn("Isolated DVR-port DHCP failed to start (needs root / CAP_NET_RAW)", "error", err)
+					m.dvrDHCP = dhcpSrv
+				} else {
+					m.dvrDHCP = dhcpSrv
+				}
+			}
+		}
+		if strings.TrimSpace(dp.WebProxyListen) != "" {
+			wp, err := dvrport.NewWebProxy(dp.WebProxyListen, cfg.DVR.Host, cfg.DVR.HTTPPort, m.logger)
+			if err != nil {
+				m.logger.Warn("DVR admin web proxy config error", "error", err)
+			} else if err := wp.Start(); err != nil {
+				m.logger.Warn("DVR admin web proxy failed to listen", "listen", dp.WebProxyListen, "error", err)
+			} else {
+				m.dvrWebProxy = wp
+			}
+		}
+		if strings.TrimSpace(dp.SDKProxyListen) != "" {
+			sp := dvrport.NewTCPProxy(dp.SDKProxyListen, net.JoinHostPort(cfg.DVR.Host, "8000"), m.logger)
+			if err := sp.Start(ctx); err != nil {
+				m.logger.Warn("DVR SDK TCP proxy failed to listen", "listen", dp.SDKProxyListen, "error", err)
+			} else {
+				m.dvrSDKProxy = sp
+			}
 		}
 	}
 
@@ -281,7 +343,7 @@ func (m *Manager) startLocked(parentCtx context.Context) error {
 	return nil
 }
 
-// Stop gracefully shuts down all virtual cameras, WS-Discovery, and alertStream.
+// Stop gracefully shuts down all virtual cameras, WS-Discovery, DVR proxy port services, and alertStream.
 func (m *Manager) Stop(ctx context.Context) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -292,6 +354,18 @@ func (m *Manager) stopLocked(ctx context.Context) {
 	if m.wsd != nil {
 		m.wsd.Stop()
 		m.wsd = nil
+	}
+	if m.dvrDHCP != nil {
+		m.dvrDHCP.Stop()
+		m.dvrDHCP = nil
+	}
+	if m.dvrWebProxy != nil {
+		_ = m.dvrWebProxy.Stop(ctx)
+		m.dvrWebProxy = nil
+	}
+	if m.dvrSDKProxy != nil {
+		_ = m.dvrSDKProxy.Stop()
+		m.dvrSDKProxy = nil
 	}
 	if m.runCancel != nil {
 		m.runCancel()
@@ -450,6 +524,27 @@ func (m *Manager) Status() SystemStatus {
 		advIP = config.DetectPrimaryIP()
 	}
 
+	dpStatus := DVRPortStatus{
+		Enabled:       m.cfg.Network.DVRPort.Enabled,
+		Interface:     m.cfg.Network.DVRPort.EffectiveInterface(),
+		VLANID:        m.cfg.Network.DVRPort.VLANID,
+		LocalCIDR:     m.cfg.Network.DVRPort.LocalCIDR,
+		HostRouteOnly: m.cfg.Network.DVRPort.HostRouteOnly,
+	}
+	if m.dvrDHCP != nil {
+		dpStatus.DHCP = m.dvrDHCP.Stats()
+	}
+	if m.dvrWebProxy != nil {
+		_, port, _ := net.SplitHostPort(m.dvrWebProxy.Addr())
+		if port != "" {
+			dpStatus.WebProxyURL = fmt.Sprintf("http://%s:%s", advIP, port)
+		}
+		dpStatus.WebProxyReqs = m.dvrWebProxy.Requests()
+	}
+	if m.dvrSDKProxy != nil {
+		dpStatus.SDKProxyAddr = m.dvrSDKProxy.Addr()
+	}
+
 	st := SystemStatus{
 		Version:          m.version,
 		StartedAt:        m.startedAt,
@@ -462,6 +557,7 @@ func (m *Manager) Status() SystemStatus {
 		DVRHost:          m.cfg.DVR.Host,
 		DVRModel:         m.cfg.DVR.Model,
 		NetworkMode:      m.cfg.Network.Mode,
+		UplinkInterface:  m.cfg.Network.EffectiveUplinkInterface(),
 		AdvertiseIP:      advIP,
 		WSDiscoveryOn:    m.cfg.Network.WSDiscovery,
 		WSDProbesSeen:    probes,
@@ -469,6 +565,7 @@ func (m *Manager) Status() SystemStatus {
 		AlertStreamOn:    m.cfg.DVR.MotionEvents,
 		AlertConnected:   alertConn,
 		AlertEventsTotal: alertTotal,
+		DVRPort:          dpStatus,
 	}
 
 	ids := make([]int, 0, len(m.cameras))

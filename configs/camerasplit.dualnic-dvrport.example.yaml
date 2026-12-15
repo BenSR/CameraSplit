@@ -1,0 +1,187 @@
+# CameraSplit — Dual-NIC Isolated DVR Proxy Port + UDM Uplink Example (4-NIC x86 Box)
+#
+# Physical wiring:
+#   - NIC 1 (enp1s0) -> Single Ethernet uplink to your UniFi UDM (optional VLAN 20 for Protect)
+#   - NIC 2 (enp2s0) -> Direct Ethernet cable to Hikvision DS-7216HUHI-K2 (isolated from LAN!)
+#
+# Two DVR addressing options on enp2s0:
+#   Option A (shown below): Built-in isolated DHCP server on enp2s0 (10.72.16.1/24 -> gives DVR 10.72.16.10)
+#   Option B (zero DVR config): Set dhcp: false, host_route_only: true, dvr.host: 192.168.1.64, local_cidr: 192.168.1.254/32
+#
+# Access Hikvision admin web UI from your UDM LAN at: http://<x86-uplink-ip>:8091
+# Access CameraSplit Web Dashboard at:                http://<x86-uplink-ip>:8090
+
+dvr:
+  model: DS-7216HUHI-K2
+  host: 10.72.16.10
+  rtsp_port: 554
+  http_port: 80
+  username: admin
+  password: "${CAMERASPLIT_DVR_PASSWORD}"
+  motion_events: true
+
+network:
+  mode: macvlan
+  interface: enp1s0 # Uplink NIC to UDM / UniFi Protect
+  vlan_id: 0        # Set e.g. 20 if your UniFi cameras live on a tagged VLAN
+  ws_discovery: true
+  macvlan:
+    subnet: 192.168.1.0/24
+    gateway: 192.168.1.1
+    ip_start: 192.168.1.201
+  dvr_port:
+    enabled: true
+    interface: enp2s0        # Dedicated NIC plugged straight into Hikvision DS-7216HUHI-K2
+    vlan_id: 0               # Optional 802.1Q VLAN tag on DVR port (0 = direct untagged cable)
+    local_cidr: 10.72.16.1/24
+    host_route_only: false   # Set true + local_cidr: 192.168.1.254/32 to keep DVR's hardcoded 192.168.1.64!
+    dhcp: true               # Isolated DHCPv4 bound strictly via SO_BINDTODEVICE to enp2s0
+    web_proxy_listen: ":8091" # Reverse proxy to Hikvision admin UI from UDM LAN
+
+onvif:
+  auth_mode: validate
+  clock_skew_seconds: 300
+  manufacturer: Hikvision
+  firmware_version: V4.30.210
+
+rtsp:
+  mode: passthrough
+  dial_timeout_seconds: 10
+
+snapshot:
+  cache_seconds: 2
+  timeout_seconds: 5
+
+web:
+  enabled: true
+  listen: ":8090"
+
+channels:
+  - id: 1
+    enabled: true
+    name: Camera 01
+    mac: 02:C5:72:16:00:01
+    onvif_port: 8000
+    rtsp_port: 8554
+    main_stream: { rtsp_path: /Streaming/Channels/101, snapshot_path: /ISAPI/Streaming/channels/101/picture, width: 1920, height: 1080, fps: 15, bitrate: 4096, quality: 4, codec: H264 }
+    sub_stream:  { rtsp_path: /Streaming/Channels/102, snapshot_path: /ISAPI/Streaming/channels/102/picture, width: 704,  height: 576,  fps: 15, bitrate: 512,  quality: 1, codec: H264 }
+  - id: 2
+    enabled: true
+    name: Camera 02
+    mac: 02:C5:72:16:00:02
+    onvif_port: 8000
+    rtsp_port: 8554
+    main_stream: { rtsp_path: /Streaming/Channels/201, snapshot_path: /ISAPI/Streaming/channels/201/picture, width: 1920, height: 1080, fps: 15, bitrate: 4096, quality: 4, codec: H264 }
+    sub_stream:  { rtsp_path: /Streaming/Channels/202, snapshot_path: /ISAPI/Streaming/channels/202/picture, width: 704,  height: 576,  fps: 15, bitrate: 512,  quality: 1, codec: H264 }
+  - id: 3
+    enabled: true
+    name: Camera 03
+    mac: 02:C5:72:16:00:03
+    onvif_port: 8000
+    rtsp_port: 8554
+    main_stream: { rtsp_path: /Streaming/Channels/301, snapshot_path: /ISAPI/Streaming/channels/301/picture, width: 1920, height: 1080, fps: 15, bitrate: 4096, quality: 4, codec: H264 }
+    sub_stream:  { rtsp_path: /Streaming/Channels/302, snapshot_path: /ISAPI/Streaming/channels/302/picture, width: 704,  height: 576,  fps: 15, bitrate: 512,  quality: 1, codec: H264 }
+  - id: 4
+    enabled: true
+    name: Camera 04
+    mac: 02:C5:72:16:00:04
+    onvif_port: 8000
+    rtsp_port: 8554
+    main_stream: { rtsp_path: /Streaming/Channels/401, snapshot_path: /ISAPI/Streaming/channels/401/picture, width: 1920, height: 1080, fps: 15, bitrate: 4096, quality: 4, codec: H264 }
+    sub_stream:  { rtsp_path: /Streaming/Channels/402, snapshot_path: /ISAPI/Streaming/channels/402/picture, width: 704,  height: 576,  fps: 15, bitrate: 512,  quality: 1, codec: H264 }
+  - id: 5
+    enabled: true
+    name: Camera 05
+    mac: 02:C5:72:16:00:05
+    onvif_port: 8000
+    rtsp_port: 8554
+    main_stream: { rtsp_path: /Streaming/Channels/501, snapshot_path: /ISAPI/Streaming/channels/501/picture, width: 1920, height: 1080, fps: 15, bitrate: 4096, quality: 4, codec: H264 }
+    sub_stream:  { rtsp_path: /Streaming/Channels/502, snapshot_path: /ISAPI/Streaming/channels/502/picture, width: 704,  height: 576,  fps: 15, bitrate: 512,  quality: 1, codec: H264 }
+  - id: 6
+    enabled: true
+    name: Camera 06
+    mac: 02:C5:72:16:00:06
+    onvif_port: 8000
+    rtsp_port: 8554
+    main_stream: { rtsp_path: /Streaming/Channels/601, snapshot_path: /ISAPI/Streaming/channels/601/picture, width: 1920, height: 1080, fps: 15, bitrate: 4096, quality: 4, codec: H264 }
+    sub_stream:  { rtsp_path: /Streaming/Channels/602, snapshot_path: /ISAPI/Streaming/channels/602/picture, width: 704,  height: 576,  fps: 15, bitrate: 512,  quality: 1, codec: H264 }
+  - id: 7
+    enabled: true
+    name: Camera 07
+    mac: 02:C5:72:16:00:07
+    onvif_port: 8000
+    rtsp_port: 8554
+    main_stream: { rtsp_path: /Streaming/Channels/701, snapshot_path: /ISAPI/Streaming/channels/701/picture, width: 1920, height: 1080, fps: 15, bitrate: 4096, quality: 4, codec: H264 }
+    sub_stream:  { rtsp_path: /Streaming/Channels/702, snapshot_path: /ISAPI/Streaming/channels/702/picture, width: 704,  height: 576,  fps: 15, bitrate: 512,  quality: 1, codec: H264 }
+  - id: 8
+    enabled: true
+    name: Camera 08
+    mac: 02:C5:72:16:00:08
+    onvif_port: 8000
+    rtsp_port: 8554
+    main_stream: { rtsp_path: /Streaming/Channels/801, snapshot_path: /ISAPI/Streaming/channels/801/picture, width: 1920, height: 1080, fps: 15, bitrate: 4096, quality: 4, codec: H264 }
+    sub_stream:  { rtsp_path: /Streaming/Channels/802, snapshot_path: /ISAPI/Streaming/channels/802/picture, width: 704,  height: 576,  fps: 15, bitrate: 512,  quality: 1, codec: H264 }
+  - id: 9
+    enabled: true
+    name: Camera 09
+    mac: 02:C5:72:16:00:09
+    onvif_port: 8000
+    rtsp_port: 8554
+    main_stream: { rtsp_path: /Streaming/Channels/901, snapshot_path: /ISAPI/Streaming/channels/901/picture, width: 1920, height: 1080, fps: 15, bitrate: 4096, quality: 4, codec: H264 }
+    sub_stream:  { rtsp_path: /Streaming/Channels/902, snapshot_path: /ISAPI/Streaming/channels/902/picture, width: 704,  height: 576,  fps: 15, bitrate: 512,  quality: 1, codec: H264 }
+  - id: 10
+    enabled: true
+    name: Camera 10
+    mac: 02:C5:72:16:00:0A
+    onvif_port: 8000
+    rtsp_port: 8554
+    main_stream: { rtsp_path: /Streaming/Channels/1001, snapshot_path: /ISAPI/Streaming/channels/1001/picture, width: 1920, height: 1080, fps: 15, bitrate: 4096, quality: 4, codec: H264 }
+    sub_stream:  { rtsp_path: /Streaming/Channels/1002, snapshot_path: /ISAPI/Streaming/channels/1002/picture, width: 704,  height: 576,  fps: 15, bitrate: 512,  quality: 1, codec: H264 }
+  - id: 11
+    enabled: true
+    name: Camera 11
+    mac: 02:C5:72:16:00:0B
+    onvif_port: 8000
+    rtsp_port: 8554
+    main_stream: { rtsp_path: /Streaming/Channels/1101, snapshot_path: /ISAPI/Streaming/channels/1101/picture, width: 1920, height: 1080, fps: 15, bitrate: 4096, quality: 4, codec: H264 }
+    sub_stream:  { rtsp_path: /Streaming/Channels/1102, snapshot_path: /ISAPI/Streaming/channels/1102/picture, width: 704,  height: 576,  fps: 15, bitrate: 512,  quality: 1, codec: H264 }
+  - id: 12
+    enabled: true
+    name: Camera 12
+    mac: 02:C5:72:16:00:0C
+    onvif_port: 8000
+    rtsp_port: 8554
+    main_stream: { rtsp_path: /Streaming/Channels/1201, snapshot_path: /ISAPI/Streaming/channels/1201/picture, width: 1920, height: 1080, fps: 15, bitrate: 4096, quality: 4, codec: H264 }
+    sub_stream:  { rtsp_path: /Streaming/Channels/1202, snapshot_path: /ISAPI/Streaming/channels/1202/picture, width: 704,  height: 576,  fps: 15, bitrate: 512,  quality: 1, codec: H264 }
+  - id: 13
+    enabled: true
+    name: Camera 13
+    mac: 02:C5:72:16:00:0D
+    onvif_port: 8000
+    rtsp_port: 8554
+    main_stream: { rtsp_path: /Streaming/Channels/1301, snapshot_path: /ISAPI/Streaming/channels/1301/picture, width: 1920, height: 1080, fps: 15, bitrate: 4096, quality: 4, codec: H264 }
+    sub_stream:  { rtsp_path: /Streaming/Channels/1302, snapshot_path: /ISAPI/Streaming/channels/1302/picture, width: 704,  height: 576,  fps: 15, bitrate: 512,  quality: 1, codec: H264 }
+  - id: 14
+    enabled: true
+    name: Camera 14
+    mac: 02:C5:72:16:00:0E
+    onvif_port: 8000
+    rtsp_port: 8554
+    main_stream: { rtsp_path: /Streaming/Channels/1401, snapshot_path: /ISAPI/Streaming/channels/1401/picture, width: 1920, height: 1080, fps: 15, bitrate: 4096, quality: 4, codec: H264 }
+    sub_stream:  { rtsp_path: /Streaming/Channels/1402, snapshot_path: /ISAPI/Streaming/channels/1402/picture, width: 704,  height: 576,  fps: 15, bitrate: 512,  quality: 1, codec: H264 }
+  - id: 15
+    enabled: true
+    name: Camera 15
+    mac: 02:C5:72:16:00:0F
+    onvif_port: 8000
+    rtsp_port: 8554
+    main_stream: { rtsp_path: /Streaming/Channels/1501, snapshot_path: /ISAPI/Streaming/channels/1501/picture, width: 1920, height: 1080, fps: 15, bitrate: 4096, quality: 4, codec: H264 }
+    sub_stream:  { rtsp_path: /Streaming/Channels/1502, snapshot_path: /ISAPI/Streaming/channels/1502/picture, width: 704,  height: 576,  fps: 15, bitrate: 512,  quality: 1, codec: H264 }
+  - id: 16
+    enabled: true
+    name: Camera 16
+    mac: 02:C5:72:16:00:10
+    onvif_port: 8000
+    rtsp_port: 8554
+    main_stream: { rtsp_path: /Streaming/Channels/1601, snapshot_path: /ISAPI/Streaming/channels/1601/picture, width: 1920, height: 1080, fps: 15, bitrate: 4096, quality: 4, codec: H264 }
+    sub_stream:  { rtsp_path: /Streaming/Channels/1602, snapshot_path: /ISAPI/Streaming/channels/1602/picture, width: 704,  height: 576,  fps: 15, bitrate: 512,  quality: 1, codec: H264 }

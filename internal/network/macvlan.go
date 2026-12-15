@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -51,7 +52,10 @@ func InterfaceName(channelID int) string {
 
 // BuildSpecs computes the MacVLAN interface specifications for all enabled channels in cfg.
 func BuildSpecs(cfg *config.Config) ([]InterfaceSpec, error) {
-	parent := strings.TrimSpace(cfg.Network.Interface)
+	if cfg.Network.Mode != config.NetworkModeMacVLAN {
+		return nil, nil
+	}
+	parent := cfg.Network.EffectiveUplinkInterface()
 	if parent == "" {
 		parent = DetectDefaultInterface()
 	}
@@ -109,30 +113,88 @@ func BuildSpecs(cfg *config.Config) ([]InterfaceSpec, error) {
 	return specs, nil
 }
 
-// GenerateSetupScript generates an idempotent shell script that configures native Linux MacVLAN
-// interfaces, ARP isolation sysctls, and per-camera source policy routing on bare-metal x86_64 Linux.
+// GenerateSetupScript generates an idempotent shell script that configures:
+// 1. Optional dedicated DVR proxy NIC (and optional 802.1Q VLAN / conflict-free /32 host route)
+// 2. Optional 802.1Q VLAN sub-interface on the UDM/UniFi uplink NIC
+// 3. Native Linux MacVLAN virtual camera interfaces, ARP isolation sysctls, and source policy routing
 func GenerateSetupScript(cfg *config.Config) (string, error) {
 	specs, err := BuildSpecs(cfg)
 	if err != nil {
 		return "", err
 	}
+
 	var b strings.Builder
 	b.WriteString("#!/usr/bin/env bash\n")
 	b.WriteString("set -euo pipefail\n\n")
-	b.WriteString("# CameraSplit Native Linux MacVLAN Setup\n")
-	b.WriteString("# Gives each virtual ONVIF camera its own L2 MAC, LAN IP, ARP isolation, and source policy routing.\n\n")
-	b.WriteString("# 1. Prevent Linux ARP flux (critical so UniFi Protect sees 16 distinct MACs)\n")
+	b.WriteString("# CameraSplit Native Linux Network Setup (Bare-Metal x86_64)\n")
+	b.WriteString("# Configures optional DVR proxy port, 802.1Q VLANs, ARP isolation, and MacVLAN cameras.\n\n")
+
+	if cfg.Network.VLANID > 0 || (cfg.Network.DVRPort.Enabled && cfg.Network.DVRPort.VLANID > 0) {
+		b.WriteString("# Load 802.1Q VLAN kernel module\n")
+		b.WriteString("modprobe 8021q 2>/dev/null || true\n\n")
+	}
+
+	b.WriteString("# Prevent Linux ARP flux across NICs/MacVLANs and keep DVR isolated (no L3 forwarding)\n")
 	b.WriteString("sysctl -w net.ipv4.conf.all.arp_ignore=1 >/dev/null\n")
 	b.WriteString("sysctl -w net.ipv4.conf.all.arp_announce=2 >/dev/null\n")
 	b.WriteString("sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null\n\n")
 
+	// 1. Optional Dedicated DVR Proxy Port (direct cable / isolated VLAN to Hikvision DVR)
+	if cfg.Network.DVRPort.Enabled {
+		dp := cfg.Network.DVRPort
+		phys := strings.TrimSpace(dp.Interface)
+		eff := dp.EffectiveInterface()
+		localIP, _, err := net.ParseCIDR(strings.TrimSpace(dp.LocalCIDR))
+		if err != nil || localIP.To4() == nil {
+			return "", fmt.Errorf("invalid network.dvr_port.local_cidr %q", dp.LocalCIDR)
+		}
+
+		b.WriteString(fmt.Sprintf("# Dedicated Hikvision DVR Proxy Port (%s -> %s)\n", eff, cfg.DVR.Host))
+		b.WriteString(fmt.Sprintf("ip link set %s up\n", phys))
+		if dp.VLANID > 0 {
+			b.WriteString(fmt.Sprintf("if ! ip link show %s >/dev/null 2>&1; then\n", eff))
+			b.WriteString(fmt.Sprintf("  ip link add link %s name %s type vlan id %d\n", phys, eff, dp.VLANID))
+			b.WriteString("fi\n")
+			b.WriteString(fmt.Sprintf("ip link set %s up\n", eff))
+		}
+		b.WriteString(fmt.Sprintf("sysctl -w net.ipv4.conf.%s.arp_ignore=1 >/dev/null\n", sysctlIface(eff)))
+		b.WriteString(fmt.Sprintf("sysctl -w net.ipv4.conf.%s.arp_announce=2 >/dev/null\n", sysctlIface(eff)))
+		b.WriteString(fmt.Sprintf("sysctl -w net.ipv4.conf.%s.rp_filter=2 >/dev/null\n", sysctlIface(eff)))
+
+		if dp.HostRouteOnly {
+			// Assign /32 on DVR NIC + explicit /32 route to DVR IP so it NEVER collides with UDM's LAN subnet
+			b.WriteString(fmt.Sprintf("ip addr flush dev %s scope global 2>/dev/null || true\n", eff))
+			b.WriteString(fmt.Sprintf("ip addr replace %s/32 dev %s\n", localIP.To4().String(), eff))
+			if dvrIP := net.ParseIP(strings.TrimSpace(cfg.DVR.Host)).To4(); dvrIP != nil {
+				b.WriteString(fmt.Sprintf("ip route replace %s/32 dev %s src %s\n", dvrIP.String(), eff, localIP.To4().String()))
+			}
+		} else {
+			b.WriteString(fmt.Sprintf("ip addr flush dev %s scope global 2>/dev/null || true\n", eff))
+			b.WriteString(fmt.Sprintf("ip addr replace %s dev %s\n", strings.TrimSpace(dp.LocalCIDR), eff))
+		}
+		b.WriteString("\n")
+	}
+
+	// 2. Optional 802.1Q VLAN sub-interface on UDM/UniFi uplink NIC
+	if cfg.Network.VLANID > 0 {
+		phys := strings.TrimSpace(cfg.Network.Interface)
+		eff := cfg.Network.EffectiveUplinkInterface()
+		b.WriteString(fmt.Sprintf("# Uplink 802.1Q VLAN interface (%s -> UniFi Protect VLAN %d)\n", eff, cfg.Network.VLANID))
+		b.WriteString(fmt.Sprintf("ip link set %s up\n", phys))
+		b.WriteString(fmt.Sprintf("if ! ip link show %s >/dev/null 2>&1; then\n", eff))
+		b.WriteString(fmt.Sprintf("  ip link add link %s name %s type vlan id %d\n", phys, eff, cfg.Network.VLANID))
+		b.WriteString("fi\n")
+		b.WriteString(fmt.Sprintf("ip link set %s up\n\n", eff))
+	}
+
+	// 3. Per-Camera MacVLAN Virtual Interfaces (in macvlan mode)
 	for _, s := range specs {
 		b.WriteString(fmt.Sprintf("# Channel %02d: %s (%s @ %s)\n", s.ChannelID, s.CameraName, s.IP, s.MAC))
 		b.WriteString(fmt.Sprintf("ip link del %s 2>/dev/null || true\n", s.Name))
 		b.WriteString(fmt.Sprintf("ip link add %s link %s address %s type macvlan mode bridge\n", s.Name, s.Parent, s.MAC))
-		b.WriteString(fmt.Sprintf("sysctl -w net.ipv4.conf.%s.arp_ignore=1 >/dev/null\n", s.Name))
-		b.WriteString(fmt.Sprintf("sysctl -w net.ipv4.conf.%s.arp_announce=2 >/dev/null\n", s.Name))
-		b.WriteString(fmt.Sprintf("sysctl -w net.ipv4.conf.%s.rp_filter=2 >/dev/null\n", s.Name))
+		b.WriteString(fmt.Sprintf("sysctl -w net.ipv4.conf.%s.arp_ignore=1 >/dev/null\n", sysctlIface(s.Name)))
+		b.WriteString(fmt.Sprintf("sysctl -w net.ipv4.conf.%s.arp_announce=2 >/dev/null\n", sysctlIface(s.Name)))
+		b.WriteString(fmt.Sprintf("sysctl -w net.ipv4.conf.%s.rp_filter=2 >/dev/null\n", sysctlIface(s.Name)))
 		b.WriteString(fmt.Sprintf("ip addr add %s/%d dev %s\n", s.IP, s.PrefixLen, s.Name))
 		b.WriteString(fmt.Sprintf("ip link set %s up\n", s.Name))
 		b.WriteString(fmt.Sprintf("ip route flush table %d 2>/dev/null || true\n", s.RoutingTable))
@@ -143,16 +205,18 @@ func GenerateSetupScript(cfg *config.Config) (string, error) {
 		b.WriteString(fmt.Sprintf("while ip rule del pref %d 2>/dev/null; do :; done\n", s.RulePriority))
 		b.WriteString(fmt.Sprintf("ip rule add from %s/32 table %d pref %d\n\n", s.IP, s.RoutingTable, s.RulePriority))
 	}
-	b.WriteString("echo \"CameraSplit MacVLAN setup complete.\"\n")
+
+	b.WriteString("echo \"CameraSplit network setup complete.\"\n")
 	return b.String(), nil
 }
 
-// GenerateTeardownScript creates a clean shell script removing all CameraSplit MacVLAN interfaces and policy routes.
+// GenerateTeardownScript creates a clean shell script removing CameraSplit MacVLAN interfaces,
+// policy routes, and DVR proxy port host routes / VLAN sub-interfaces.
 func GenerateTeardownScript(cfg *config.Config) string {
 	var b strings.Builder
 	b.WriteString("#!/usr/bin/env bash\n")
 	b.WriteString("set -euo pipefail\n\n")
-	b.WriteString("# CameraSplit Native Linux MacVLAN Teardown\n")
+	b.WriteString("# CameraSplit Native Linux Network Teardown\n")
 	for _, ch := range cfg.Channels {
 		name := InterfaceName(ch.ID)
 		table := RoutingTableBase + ch.ID
@@ -161,11 +225,28 @@ func GenerateTeardownScript(cfg *config.Config) string {
 		b.WriteString(fmt.Sprintf("ip route flush table %d 2>/dev/null || true\n", table))
 		b.WriteString(fmt.Sprintf("ip link del %s 2>/dev/null || true\n", name))
 	}
-	b.WriteString("echo \"CameraSplit MacVLAN teardown complete.\"\n")
+	if cfg.Network.DVRPort.Enabled {
+		dp := cfg.Network.DVRPort
+		eff := dp.EffectiveInterface()
+		if dp.HostRouteOnly {
+			if dvrIP := net.ParseIP(strings.TrimSpace(cfg.DVR.Host)).To4(); dvrIP != nil {
+				b.WriteString(fmt.Sprintf("ip route del %s/32 dev %s 2>/dev/null || true\n", dvrIP.String(), eff))
+			}
+		}
+		if dp.VLANID > 0 {
+			b.WriteString(fmt.Sprintf("ip link del %s 2>/dev/null || true\n", eff))
+		}
+	}
+	b.WriteString("echo \"CameraSplit network teardown complete.\"\n")
 	return b.String()
 }
 
-// ApplySetup executes the Linux ip/sysctl commands directly to bring up all MacVLAN interfaces.
+// sysctlIface converts interface names with dots (like enp2s0.50) to Linux sysctl slash notation (enp2s0/50).
+func sysctlIface(name string) string {
+	return strings.ReplaceAll(name, ".", "/")
+}
+
+// ApplySetup executes the Linux ip/sysctl commands directly to bring up DVR port, VLANs, and MacVLAN interfaces.
 // Requires root or CAP_NET_ADMIN.
 func ApplySetup(cfg *config.Config) error {
 	script, err := GenerateSetupScript(cfg)
@@ -174,7 +255,7 @@ func ApplySetup(cfg *config.Config) error {
 	}
 	cmd := exec.Command("bash", "-c", script)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("macvlan setup failed (%v): %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("network setup failed (%v): %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -184,7 +265,7 @@ func ApplyTeardown(cfg *config.Config) error {
 	script := GenerateTeardownScript(cfg)
 	cmd := exec.Command("bash", "-c", script)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("macvlan teardown failed (%v): %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("network teardown failed (%v): %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -248,7 +329,6 @@ func CheckStatus(cfg *config.Config) ([]InterfaceStatus, error) {
 
 // DetectDefaultInterface finds the primary non-loopback UP Ethernet interface on this Linux host.
 func DetectDefaultInterface() string {
-	// Prefer reading `ip route show default` on Linux
 	if out, err := exec.Command("ip", "-4", "route", "show", "default").Output(); err == nil {
 		fields := strings.Fields(string(out))
 		for i := 0; i < len(fields)-1; i++ {
@@ -266,7 +346,7 @@ func DetectDefaultInterface() string {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-		if strings.HasPrefix(iface.Name, "cs_cam") || strings.HasPrefix(iface.Name, "veth") || strings.HasPrefix(iface.Name, "br-") {
+		if isVirtualInterface(iface.Name) {
 			continue
 		}
 		addrs, err := iface.Addrs()
@@ -283,7 +363,7 @@ func DetectDefaultInterface() string {
 }
 
 // GenerateSystemdUnit produces a clean, hardened systemd unit file for bare-metal x86_64 Linux.
-func GenerateSystemdUnit(binaryPath, configPath string, withMacVLAN bool) string {
+func GenerateSystemdUnit(binaryPath, configPath string, withNetSetup bool) string {
 	if binaryPath == "" {
 		binaryPath = "/usr/local/bin/camerasplit"
 	}
@@ -299,27 +379,28 @@ func GenerateSystemdUnit(binaryPath, configPath string, withMacVLAN bool) string
 
 	b.WriteString("[Service]\n")
 	b.WriteString("Type=simple\n")
-	if withMacVLAN {
+	if withNetSetup {
 		b.WriteString(fmt.Sprintf("ExecStartPre=%s net setup --config %s\n", binaryPath, configPath))
 	}
 	b.WriteString(fmt.Sprintf("ExecStart=%s serve --config %s\n", binaryPath, configPath))
 	b.WriteString("ExecReload=/bin/kill -HUP $MAINPID\n")
-	if withMacVLAN {
+	if withNetSetup {
 		b.WriteString(fmt.Sprintf("ExecStopPost=-%s net teardown --config %s\n", binaryPath, configPath))
 	}
 	b.WriteString("Restart=always\n")
 	b.WriteString("RestartSec=5\n")
 	b.WriteString("LimitNOFILE=65536\n")
-	b.WriteString("# Allow binding privileged ports (<1024) and managing MacVLAN if enabled\n")
-	b.WriteString("AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN\n")
-	b.WriteString("CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN\n\n")
+	b.WriteString("# Allow binding privileged ports (<1024), SO_BINDTODEVICE DHCP, VLANs, and MacVLAN\n")
+	b.WriteString("AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN CAP_NET_RAW\n")
+	b.WriteString("CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN CAP_NET_RAW\n\n")
 
 	b.WriteString("[Install]\n")
 	b.WriteString("WantedBy=multi-user.target\n")
 	return b.String()
 }
 
-// ListHostInterfaces returns available non-loopback IPv4 host interfaces for the UI/CLI wizard.
+// ListHostInterfaces returns all non-loopback, non-virtual host Ethernet interfaces —
+// including unassigned spare NICs (with no IP yet) on a multi-NIC server, plus live link-carrier state.
 func ListHostInterfaces() []map[string]string {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -327,27 +408,68 @@ func ListHostInterfaces() []map[string]string {
 	}
 	var result []map[string]string
 	for _, iface := range ifaces {
-		if iface.Flags&net.FlagLoopback != 0 || strings.HasPrefix(iface.Name, "cs_cam") {
+		if iface.Flags&net.FlagLoopback != 0 || isVirtualInterface(iface.Name) {
 			continue
 		}
+
+		ipStr, cidrStr, subnetStr := "", "", ""
 		addrs, _ := iface.Addrs()
 		for _, a := range addrs {
 			if ipNet, ok := a.(*net.IPNet); ok {
 				if v4 := ipNet.IP.To4(); v4 != nil {
 					ones, _ := ipNet.Mask.Size()
-					result = append(result, map[string]string{
-						"name":   iface.Name,
-						"ip":     v4.String(),
-						"cidr":   v4.String() + "/" + strconv.Itoa(ones),
-						"subnet": (&net.IPNet{IP: v4.Mask(ipNet.Mask), Mask: ipNet.Mask}).String(),
-						"mac":    iface.HardwareAddr.String(),
-					})
+					ipStr = v4.String()
+					cidrStr = v4.String() + "/" + strconv.Itoa(ones)
+					subnetStr = (&net.IPNet{IP: v4.Mask(ipNet.Mask), Mask: ipNet.Mask}).String()
 					break
 				}
 			}
 		}
+
+		state := "down"
+		if iface.Flags&net.FlagUp != 0 {
+			state = "up"
+		}
+		carrier := readCarrierState(iface.Name)
+
+		result = append(result, map[string]string{
+			"name":    iface.Name,
+			"ip":      ipStr,
+			"cidr":    cidrStr,
+			"subnet":  subnetStr,
+			"mac":     iface.HardwareAddr.String(),
+			"state":   state,
+			"carrier": carrier,
+		})
 	}
 	return result
+}
+
+func isVirtualInterface(name string) bool {
+	for _, p := range []string{"cs_cam", "veth", "br-", "docker", "virbr", "tailscale", "wg", "lo"} {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func readCarrierState(ifaceName string) string {
+	data, err := os.ReadFile(filepath.Join("/sys/class/net", ifaceName, "carrier"))
+	if err == nil {
+		v := strings.TrimSpace(string(data))
+		if v == "1" {
+			return "up"
+		}
+		if v == "0" {
+			return "down"
+		}
+	}
+	op, err := os.ReadFile(filepath.Join("/sys/class/net", ifaceName, "operstate"))
+	if err == nil {
+		return strings.TrimSpace(string(op))
+	}
+	return "unknown"
 }
 
 // DetectDefaultGateway returns the host's default IPv4 gateway (e.g. "192.168.1.1") via `ip -4 route show default`.
@@ -364,7 +486,7 @@ func DetectDefaultGateway() string {
 }
 
 // SuggestMacVLANStartIP picks a sensible starting IP for 16 virtual cameras inside subnetCIDR
-// (e.g. .201 for a /24 or larger, or +20 inside smaller subnets).
+// (e.g. .201 for a /24 or larger, or +10 inside smaller subnets).
 func SuggestMacVLANStartIP(subnetCIDR string) string {
 	_, ipNet, err := net.ParseCIDR(strings.TrimSpace(subnetCIDR))
 	if err != nil {
@@ -387,8 +509,8 @@ func SuggestMacVLANStartIP(subnetCIDR string) string {
 
 // InstallSystemdService writes /etc/systemd/system/camerasplit.service, reloads systemd,
 // enables the unit on boot, and restarts it. Requires root.
-func InstallSystemdService(binaryPath, configPath string, withMacVLAN bool) error {
-	unit := GenerateSystemdUnit(binaryPath, configPath, withMacVLAN)
+func InstallSystemdService(binaryPath, configPath string, withNetSetup bool) error {
+	unit := GenerateSystemdUnit(binaryPath, configPath, withNetSetup)
 	if err := writeSystemdUnitFile("/etc/systemd/system/camerasplit.service", unit); err != nil {
 		return err
 	}
@@ -408,5 +530,3 @@ func InstallSystemdService(binaryPath, configPath string, withMacVLAN bool) erro
 func writeSystemdUnitFile(path, content string) error {
 	return os.WriteFile(path, []byte(content), 0o644)
 }
-
-

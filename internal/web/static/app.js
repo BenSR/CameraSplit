@@ -61,10 +61,16 @@ async function loadNetworkHelpers() {
       api("/api/network/systemd-unit"),
     ]);
     const list = (ifaces.interfaces || [])
-      .map(i => `<div><code>${i.name}</code> &mdash; ${i.cidr} (subnet ${i.subnet}, MAC ${i.mac})</div>`)
+      .map(i => {
+        const link = i.carrier === "up"
+          ? `<span style="color:#22c55e;font-weight:700;">LINK UP</span>`
+          : `<span style="color:#94a3b8;">${escapeHTML(i.carrier || "no link")}</span>`;
+        const addr = i.cidr ? `${escapeHTML(i.cidr)} (subnet ${escapeHTML(i.subnet)})` : `<em>unassigned</em>`;
+        return `<div><code>${escapeHTML(i.name)}</code> [${link}] &mdash; ${addr}, MAC ${escapeHTML(i.mac)}</div>`;
+      })
       .join("");
     document.getElementById("host-ifaces-box").innerHTML =
-      `<strong>Detected Host NICs</strong> (default: <code>${ifaces.default_interface || "unknown"}</code>, primary IP: <code>${ifaces.primary_ip}</code>):<div style="margin-top:6px;">${list || "None detected"}</div>`;
+      `<strong>Detected Host NICs</strong> (default uplink: <code>${escapeHTML(ifaces.default_interface || "unknown")}</code>, primary IP: <code>${escapeHTML(ifaces.primary_ip)}</code>):<div style="margin-top:6px;">${list || "None detected"}</div>`;
     document.getElementById("macvlan-script").textContent = scripts.setup_script || "";
     document.getElementById("systemd-unit").textContent = unit.unit || "";
   } catch (err) {
@@ -79,6 +85,27 @@ function renderStatus() {
   document.getElementById("pill-mode").textContent = "Mode: " + s.network_mode;
   document.getElementById("pill-host").textContent = `${s.host_os}/${s.host_arch} (${s.num_cpu} CPU)`;
   document.getElementById("pill-mem").textContent = `${s.memory_alloc_mb.toFixed(1)} MB RAM`;
+
+  const dp = s.dvr_port || {};
+  const dpPill = document.getElementById("pill-dvr-port");
+  if (dp.enabled) {
+    let txt = `DVR Port: ${dp.interface}`;
+    if (dp.dhcp && dp.dhcp.running) {
+      txt += dp.dhcp.last_client_mac ? ` (DHCP leased ${dp.dhcp.lease_ip})` : ` (DHCP ready)`;
+    }
+    dpPill.textContent = txt;
+    dpPill.style.display = "inline-block";
+  } else {
+    dpPill.style.display = "none";
+  }
+
+  const dvrBtn = document.getElementById("btn-dvr-admin");
+  if (dp.web_proxy_url) {
+    dvrBtn.href = dp.web_proxy_url;
+    dvrBtn.classList.remove("hidden");
+  } else {
+    dvrBtn.classList.add("hidden");
+  }
 
   document.getElementById("stat-running").textContent = `${s.running_channels} / ${s.enabled_channels}`;
   document.getElementById("stat-streams").textContent = s.active_streams;
@@ -144,12 +171,23 @@ function populateForms() {
 
   document.getElementById("net-mode").value = c.network.mode || "multiport";
   document.getElementById("net-iface").value = c.network.interface || "";
+  document.getElementById("net-vlan-id").value = c.network.vlan_id || 0;
   document.getElementById("net-advertise-ip").value = c.network.advertise_ip || "";
   document.getElementById("net-subnet").value = (c.network.macvlan && c.network.macvlan.subnet) || "";
   document.getElementById("net-gateway").value = (c.network.macvlan && c.network.macvlan.gateway) || "";
   document.getElementById("net-ip-start").value = (c.network.macvlan && c.network.macvlan.ip_start) || "";
   document.getElementById("onvif-auth-mode").value = c.onvif.auth_mode || "validate";
   document.getElementById("rtsp-mode").value = c.rtsp.mode || "passthrough";
+
+  const dp = c.network.dvr_port || {};
+  document.getElementById("dvrport-enabled").checked = !!dp.enabled;
+  document.getElementById("dvrport-iface").value = dp.interface || "";
+  document.getElementById("dvrport-vlan").value = dp.vlan_id || 0;
+  document.getElementById("dvrport-cidr").value = dp.local_cidr || "10.72.16.1/24";
+  document.getElementById("dvrport-dhcp").checked = !!dp.dhcp;
+  document.getElementById("dvrport-hostroute").checked = !!dp.host_route_only;
+  document.getElementById("dvrport-webproxy").value = dp.web_proxy_listen || "";
+  document.getElementById("dvrport-sdkproxy").value = dp.sdk_proxy_listen || "";
 
   const tbody = document.getElementById("channels-tbody");
   tbody.innerHTML = (c.channels || []).map((ch, idx) => `
@@ -184,12 +222,23 @@ function collectConfigFromForms() {
 
   cfg.network.mode = document.getElementById("net-mode").value;
   cfg.network.interface = document.getElementById("net-iface").value.trim();
+  cfg.network.vlan_id = parseInt(document.getElementById("net-vlan-id").value, 10) || 0;
   cfg.network.advertise_ip = document.getElementById("net-advertise-ip").value.trim();
   cfg.network.macvlan = {
     subnet: document.getElementById("net-subnet").value.trim(),
     gateway: document.getElementById("net-gateway").value.trim(),
     ip_start: document.getElementById("net-ip-start").value.trim(),
     auto_setup: (cfg.network.macvlan && cfg.network.macvlan.auto_setup) || false,
+  };
+  cfg.network.dvr_port = {
+    enabled: document.getElementById("dvrport-enabled").checked,
+    interface: document.getElementById("dvrport-iface").value.trim(),
+    vlan_id: parseInt(document.getElementById("dvrport-vlan").value, 10) || 0,
+    local_cidr: document.getElementById("dvrport-cidr").value.trim(),
+    dhcp: document.getElementById("dvrport-dhcp").checked,
+    host_route_only: document.getElementById("dvrport-hostroute").checked,
+    web_proxy_listen: document.getElementById("dvrport-webproxy").value.trim(),
+    sdk_proxy_listen: document.getElementById("dvrport-sdkproxy").value.trim(),
   };
   cfg.onvif.auth_mode = document.getElementById("onvif-auth-mode").value;
   cfg.rtsp.mode = document.getElementById("rtsp-mode").value;

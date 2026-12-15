@@ -14,13 +14,6 @@ import (
 func TestWizardMacVLANWithDiscoveryAndSystemd(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "camerasplit.yaml")
 
-	// Simulate user pressing Enter on recommended defaults and typing DVR IP & password:
-	// Step 1: Model -> 1 (DS-7216HUHI-K2)
-	// Step 2: DVR Host=192.168.10.64, HTTP=80, RTSP=554, user=admin, pass=Secret99, discover=y
-	// Step 3: Channels -> 1 (keep discovered), motion=y
-	// Step 4: Network -> 1 (MacVLAN), NIC=1 (eno1), subnet=default, gw=default, ipStart=default, ports=1 (8000/8554), wsd=y
-	// Step 5: Auth=1 (DVR creds), RTSP=1 (passthrough), Web=y, WebPort=8090
-	// Step 6: Save=y, ApplyMacVLAN=y, InstallSystemd=y
 	input := strings.Join([]string{
 		"1",             // Model: DS-7216HUHI-K2
 		"192.168.10.64", // DVR host
@@ -31,8 +24,10 @@ func TestWizardMacVLANWithDiscoveryAndSystemd(t *testing.T) {
 		"y",             // auto-discover
 		"1",             // keep discovered channels
 		"y",             // motion events
+		"1",             // DVR on same LAN
 		"1",             // MacVLAN mode
 		"1",             // NIC eno1
+		"0",             // Uplink VLAN 0 (untagged)
 		"",              // subnet 192.168.10.0/24
 		"",              // gw 192.168.10.1
 		"",              // ip_start 192.168.10.201
@@ -43,7 +38,7 @@ func TestWizardMacVLANWithDiscoveryAndSystemd(t *testing.T) {
 		"y",             // Web UI
 		"",              // Web port 8090
 		"y",             // Save
-		"y",             // Setup MacVLAN
+		"y",             // Setup network
 		"y",             // Install systemd
 	}, "\n") + "\n"
 
@@ -59,7 +54,7 @@ func TestWizardMacVLANWithDiscoveryAndSystemd(t *testing.T) {
 		NoColor:    true,
 		ListIfaces: func() []map[string]string {
 			return []map[string]string{
-				{"name": "eno1", "ip": "192.168.10.20", "cidr": "192.168.10.20/24", "subnet": "192.168.10.0/24", "mac": "aa:bb:cc:dd:ee:ff"},
+				{"name": "eno1", "ip": "192.168.10.20", "cidr": "192.168.10.20/24", "subnet": "192.168.10.0/24", "mac": "aa:bb:cc:dd:ee:ff", "carrier": "up"},
 			}
 		},
 		DefaultIface: func() string { return "eno1" },
@@ -85,10 +80,10 @@ func TestWizardMacVLANWithDiscoveryAndSystemd(t *testing.T) {
 			netCalled = true
 			return nil
 		},
-		InstallSvcFn: func(binaryPath, configPath string, withMacVLAN bool) error {
+		InstallSvcFn: func(binaryPath, configPath string, withNetSetup bool) error {
 			svcCalled = true
-			if !withMacVLAN {
-				t.Errorf("expected withMacVLAN=true")
+			if !withNetSetup {
+				t.Errorf("expected withNetSetup=true")
 			}
 			return nil
 		},
@@ -126,6 +121,88 @@ func TestWizardMacVLANWithDiscoveryAndSystemd(t *testing.T) {
 	}
 }
 
+func TestWizardDualNICDVRProxyPort(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "camerasplit.yaml")
+
+	// Simulate 4-NIC server:
+	//   enp1s0 -> UDM uplink (VLAN 20, MacVLAN cameras 192.168.20.201..216)
+	//   enp2s0 -> Direct cable to Hikvision DS-7216HUHI-K2 (LINK UP, VLAN 50, built-in DHCP 10.72.16.10, Web proxy :8091)
+	//   enp3s0, enp4s0 -> unused spare ports
+	input := strings.Join([]string{
+		"1",              // DS-7216HUHI-K2 (16ch)
+		"10.72.16.10",    // DVR host
+		"",               // HTTP 80
+		"",               // RTSP 554
+		"",               // admin
+		"HikPass!",       // pass
+		"n",              // skip live discovery before NIC setup
+		"1",              // keep all 16 channels
+		"y",              // motion events
+		"2",              // Dedicated DVR Proxy NIC!
+		"",               // accept auto-suggested DVR NIC (enp2s0 — LINK UP!)
+		"50",             // DVR Port VLAN 50
+		"1",              // Built-in isolated DHCP server (10.72.16.1/24 -> 10.72.16.10)
+		"y",              // Enable DVR Admin Web UI proxy
+		"8091",           // Web proxy port
+		"1",              // MacVLAN mode on UDM uplink
+		"",               // accept auto-suggested Uplink NIC (enp1s0; enp2s0 excluded!)
+		"20",             // Uplink VLAN 20
+		"192.168.20.0/24", // Uplink VLAN subnet
+		"192.168.20.1",   // UDM gateway
+		"192.168.20.201", // First camera IP
+		"1",              // Ports 8000/8554
+		"y",              // WS-Discovery
+		"1",              // Auth: DVR creds
+		"1",              // RTSP: passthrough
+		"y",              // Web UI
+		"",               // Web port 8090
+		"y",              // Save
+		"y",              // Apply network setup
+		"y",              // Install systemd
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	w := New(Options{
+		ConfigPath: cfgPath,
+		BinaryPath: "/usr/local/bin/camerasplit",
+		In:         strings.NewReader(input),
+		Out:        &out,
+		IsRoot:     true,
+		NoColor:    true,
+		ListIfaces: func() []map[string]string {
+			return []map[string]string{
+				{"name": "enp1s0", "ip": "192.168.1.50", "cidr": "192.168.1.50/24", "subnet": "192.168.1.0/24", "mac": "00:e0:4c:00:00:01", "carrier": "up"},
+				{"name": "enp2s0", "ip": "", "cidr": "", "subnet": "", "mac": "00:e0:4c:00:00:02", "carrier": "up"},
+				{"name": "enp3s0", "ip": "", "cidr": "", "subnet": "", "mac": "00:e0:4c:00:00:03", "carrier": "down"},
+				{"name": "enp4s0", "ip": "", "cidr": "", "subnet": "", "mac": "00:e0:4c:00:00:04", "carrier": "down"},
+			}
+		},
+		DefaultIface: func() string { return "enp1s0" },
+		DefaultGW:    func() string { return "192.168.1.1" },
+		PrimaryIP:    func() string { return "192.168.1.50" },
+		SetupNetFn:   func(cfg *config.Config) error { return nil },
+		InstallSvcFn: func(binaryPath, configPath string, withNetSetup bool) error { return nil },
+	})
+
+	cfg, err := w.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Dual-NIC Wizard.Run failed: %v\nOutput:\n%s", err, out.String())
+	}
+
+	if !cfg.Network.DVRPort.Enabled || cfg.Network.DVRPort.Interface != "enp2s0" || cfg.Network.DVRPort.VLANID != 50 {
+		t.Errorf("DVRPort unexpected: %+v", cfg.Network.DVRPort)
+	}
+	if !cfg.Network.DVRPort.DHCP || cfg.Network.DVRPort.LocalCIDR != "10.72.16.1/24" || cfg.Network.DVRPort.WebProxyListen != ":8091" {
+		t.Errorf("DVRPort DHCP/proxy unexpected: %+v", cfg.Network.DVRPort)
+	}
+	if cfg.Network.Interface != "enp1s0" || cfg.Network.VLANID != 20 {
+		t.Errorf("Uplink unexpected: iface=%s vlan=%d", cfg.Network.Interface, cfg.Network.VLANID)
+	}
+	if cfg.Channels[0].BindIP != "192.168.20.201" || cfg.Channels[15].BindIP != "192.168.20.216" {
+		t.Errorf("Camera IPs unexpected: ch1=%s ch16=%s", cfg.Channels[0].BindIP, cfg.Channels[15].BindIP)
+	}
+}
+
 func TestWizardMultiPortAndChannelEditor(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "camerasplit.yaml")
 
@@ -142,6 +219,7 @@ func TestWizardMultiPortAndChannelEditor(t *testing.T) {
 		"3-4",                 // disable ch3 & ch4
 		"done",                // finish editor
 		"n",                   // motion events off
+		"1",                   // DVR on same LAN
 		"2",                   // Multi-Port mode
 		"10.0.0.10",           // advertise IP
 		"8001",                // base ONVIF port

@@ -16,6 +16,8 @@
       </div>
     </div>
     <div class="topbar-meta">
+      <a class="btn btn-primary hidden" id="btn-dvr-admin" href="#" target="_blank" rel="noopener">Open DVR Admin UI</a>
+      <span class="pill" id="pill-dvr-port" style="display:none;">DVR Port: --</span>
       <span class="pill" id="pill-mode">Mode: --</span>
       <span class="pill" id="pill-host">x86_64</span>
       <span class="pill" id="pill-mem">-- MB RAM</span>
@@ -180,8 +182,11 @@
                 <option value="static_ips">Static Pre-Configured IPs</option>
               </select>
             </label>
-            <label>Parent Ethernet Interface
-              <input type="text" id="net-iface" placeholder="e.g. eno1 or eth0" />
+            <label>Uplink Ethernet Interface (to UDM)
+              <input type="text" id="net-iface" placeholder="e.g. enp1s0 or eno1" />
+            </label>
+            <label>Uplink 802.1Q VLAN ID (0 = untagged)
+              <input type="number" id="net-vlan-id" value="0" min="0" max="4094" />
             </label>
             <label>Advertise IP (Multi-Port mode)
               <input type="text" id="net-advertise-ip" placeholder="Auto-detected host LAN IP" />
@@ -209,6 +214,39 @@
               </select>
             </label>
           </div>
+
+          <h3 style="margin-top:20px;">Dedicated DVR Proxy Port (Multi-NIC Isolation)</h3>
+          <p class="muted">Dedicate a second NIC on your x86 box directly to the Hikvision DS-7216HUHI-K2 (optionally on its own VLAN), completely isolating the DVR from your UDM LAN while keeping it reachable via CameraSplit.</p>
+          <div class="form-grid" style="margin-top:10px;">
+            <label class="checkbox-label">
+              <input type="checkbox" id="dvrport-enabled" />
+              Enable Dedicated DVR Proxy NIC
+            </label>
+            <label>DVR Physical NIC
+              <input type="text" id="dvrport-iface" placeholder="e.g. enp2s0" />
+            </label>
+            <label>DVR Port VLAN ID (0 = untagged)
+              <input type="number" id="dvrport-vlan" value="0" min="0" max="4094" />
+            </label>
+            <label>Server DVR NIC IP/CIDR
+              <input type="text" id="dvrport-cidr" placeholder="10.72.16.1/24" />
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="dvrport-dhcp" />
+              Run Isolated DHCP Server on DVR NIC
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="dvrport-hostroute" />
+              Use /32 Host Route (Keep DVR's Existing Static IP)
+            </label>
+            <label>DVR Admin Web Proxy Listen
+              <input type="text" id="dvrport-webproxy" placeholder=":8091 (blank to disable)" />
+            </label>
+            <label>DVR SDK TCP Proxy Listen (optional)
+              <input type="text" id="dvrport-sdkproxy" placeholder=":8092 (blank to disable)" />
+            </label>
+          </div>
+
           <div class="actions" style="margin-top:16px;">
             <button class="btn btn-primary" id="btn-save-network">Save Network Config &amp; Reload</button>
           </div>

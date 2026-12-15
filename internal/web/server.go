@@ -290,8 +290,8 @@ func (s *Server) handleMacVLANStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMacVLANScript(w http.ResponseWriter, r *http.Request) {
 	cfg := s.mgr.ConfigCopy(false)
-	// Allow previewing script even if user hasn't switched mode yet by projecting defaults
-	if cfg.Network.Mode != config.NetworkModeMacVLAN {
+	// Allow previewing script even if user hasn't enabled MacVLAN/DVRPort yet by projecting defaults
+	if !cfg.NeedsNetworkSetup() {
 		cfg.Network.Mode = config.NetworkModeMacVLAN
 		if cfg.Network.MacVLAN.IPStart == "" {
 			cfg.Network.MacVLAN.IPStart = "192.168.1.201"
@@ -315,7 +315,7 @@ func (s *Server) handleMacVLANScript(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSystemdUnit(w http.ResponseWriter, r *http.Request) {
 	cfg := s.mgr.ConfigCopy(false)
-	unit := network.GenerateSystemdUnit("/usr/local/bin/camerasplit", "/etc/camerasplit/camerasplit.yaml", cfg.Network.Mode == config.NetworkModeMacVLAN)
+	unit := network.GenerateSystemdUnit("/usr/local/bin/camerasplit", "/etc/camerasplit/camerasplit.yaml", cfg.NeedsNetworkSetup())
 	writeJSON(w, http.StatusOK, map[string]string{
 		"unit": unit,
 	})

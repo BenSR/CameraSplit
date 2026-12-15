@@ -474,6 +474,34 @@ func (w *Wizard) interactiveChannelEditor(cfg *config.Config) error {
 }
 
 func (w *Wizard) configureNetworking(cfg *config.Config) error {
+	ifaces := w.opts.ListIfaces()
+	defIface := cfg.Network.Interface
+	if defIface == "" {
+		defIface = w.opts.DefaultIface()
+	}
+
+	// 1. Optional Dedicated DVR Proxy Port (Multi-NIC Isolation for Hikvision DVR)
+	defDVRPort := 1
+	if cfg.Network.DVRPort.Enabled {
+		defDVRPort = 2
+	}
+	dvrPortChoice, err := w.selectMenu("How is your Hikvision DVR physically connected?", []string{
+		"On the same LAN / switch as this Linux box",
+		"Dedicated NIC on this multi-NIC box (Isolated DVR Proxy Port — direct cable or own VLAN)",
+	}, defDVRPort)
+	if err != nil {
+		return err
+	}
+
+	if dvrPortChoice == 2 {
+		if err := w.configureDVRProxyPort(cfg, ifaces, defIface); err != nil {
+			return err
+		}
+	} else {
+		cfg.Network.DVRPort = config.DVRPortConfig{Enabled: false}
+	}
+
+	// 2. Uplink Side (to UDM / UniFi Protect)
 	defaultMode := 1
 	switch cfg.Network.Mode {
 	case config.NetworkModeMultiPort:
@@ -482,7 +510,7 @@ func (w *Wizard) configureNetworking(cfg *config.Config) error {
 		defaultMode = 3
 	}
 
-	modeChoice, err := w.selectMenu("Choose how virtual cameras appear on your LAN:", []string{
+	modeChoice, err := w.selectMenu("Choose how virtual cameras appear on your UDM / UniFi Protect uplink:", []string{
 		"Native Linux MacVLAN — Dedicated LAN IP + real MAC per camera  [Recommended for UniFi Auto-Discovery]",
 		"Multi-Port Mode — Single host IP, ports 8001-8016 (zero host NIC changes; manual Advanced Adoption)",
 		"Static Pre-Configured IPs — You manage host interfaces/IPs yourself",
@@ -491,20 +519,23 @@ func (w *Wizard) configureNetworking(cfg *config.Config) error {
 		return err
 	}
 
-	ifaces := w.opts.ListIfaces()
-	defIface := cfg.Network.Interface
-	if defIface == "" {
-		defIface = w.opts.DefaultIface()
-	}
-
 	switch modeChoice {
 	case 1:
 		cfg.Network.Mode = config.NetworkModeMacVLAN
-		selectedIface, selectedSubnet, hostIP, err := w.selectHostInterface(ifaces, defIface)
+		selectedIface, selectedSubnet, hostIP, err := w.selectHostInterface(
+			"Select your x86 box's UPLINK Ethernet NIC (connected to your UDM / UniFi Protect):",
+			ifaces, defIface, cfg.Network.DVRPort.Interface,
+		)
 		if err != nil {
 			return err
 		}
 		cfg.Network.Interface = selectedIface
+
+		uplinkVLAN, err := w.promptInt("Uplink 802.1Q VLAN ID for UniFi Protect (0 = untagged)", cfg.Network.VLANID, 0, 4094)
+		if err != nil {
+			return err
+		}
+		cfg.Network.VLANID = uplinkVLAN
 
 		defSubnet := cfg.Network.MacVLAN.Subnet
 		if defSubnet == "" {
@@ -513,7 +544,7 @@ func (w *Wizard) configureNetworking(cfg *config.Config) error {
 		if defSubnet == "" {
 			defSubnet = "192.168.1.0/24"
 		}
-		subnet, err := w.promptCIDR("LAN Subnet (CIDR)", defSubnet)
+		subnet, err := w.promptCIDR("Uplink LAN / VLAN Subnet (CIDR)", defSubnet)
 		if err != nil {
 			return err
 		}
@@ -526,7 +557,7 @@ func (w *Wizard) configureNetworking(cfg *config.Config) error {
 		if defGW == "" {
 			defGW = guessGatewayFromSubnet(subnet)
 		}
-		gw, err := w.promptIPv4("LAN Gateway IP", defGW)
+		gw, err := w.promptIPv4("Uplink Gateway IP (UDM)", defGW)
 		if err != nil {
 			return err
 		}
@@ -544,7 +575,12 @@ func (w *Wizard) configureNetworking(cfg *config.Config) error {
 			endIP := offsetIPv4(ipStart, len(cfg.Channels)-1)
 			fmt.Fprintf(w.opts.Out, "  Virtual camera IP range: %s -> %s\n", w.cyan(ipStart), w.cyan(endIP))
 
-			if conflict := checkIPRangeConflict(ipStart, len(cfg.Channels), hostIP, cfg.DVR.Host, gw); conflict != "" {
+			dvrCheckIP := cfg.DVR.Host
+			if cfg.Network.DVRPort.Enabled {
+				// DVR sits on an isolated physical NIC, so only check hostIP & gateway on uplink
+				dvrCheckIP = ""
+			}
+			if conflict := checkIPRangeConflict(ipStart, len(cfg.Channels), hostIP, dvrCheckIP, gw); conflict != "" {
 				fmt.Fprintf(w.opts.Out, "%s Warning: %s\n", w.yellow("!"), conflict)
 				ok, err := w.promptYesNo("Use this range anyway?", false)
 				if err != nil {
@@ -578,6 +614,7 @@ func (w *Wizard) configureNetworking(cfg *config.Config) error {
 
 	case 2:
 		cfg.Network.Mode = config.NetworkModeMultiPort
+		cfg.Network.VLANID = 0
 		defAdv := cfg.Network.AdvertiseIP
 		if defAdv == "" {
 			defAdv = w.opts.PrimaryIP()
@@ -624,16 +661,134 @@ func (w *Wizard) configureNetworking(cfg *config.Config) error {
 	return nil
 }
 
-func (w *Wizard) selectHostInterface(ifaces []map[string]string, defIface string) (name, subnet, ip string, err error) {
-	if len(ifaces) == 0 {
-		name, err = w.promptString("Parent Linux Ethernet interface (run `ip -br link` to check)", fallbackStr(defIface, "eno1"), false)
+func (w *Wizard) configureDVRProxyPort(cfg *config.Config, ifaces []map[string]string, uplinkDef string) error {
+	dp := &cfg.Network.DVRPort
+	dp.Enabled = true
+
+	// Suggest a non-uplink NIC (preferring one with LINK UP cable detected!)
+	defDVRNIC := dp.Interface
+	if defDVRNIC == "" {
+		for _, iface := range ifaces {
+			if iface["name"] != uplinkDef && iface["carrier"] == "up" {
+				defDVRNIC = iface["name"]
+				break
+			}
+		}
+		if defDVRNIC == "" {
+			for _, iface := range ifaces {
+				if iface["name"] != uplinkDef {
+					defDVRNIC = iface["name"]
+					break
+				}
+			}
+		}
+	}
+
+	dvrNIC, _, _, err := w.selectHostInterface(
+		"Select the physical NIC plugged into your Hikvision DS-7216HUHI-K2 (DVR Proxy Port):",
+		ifaces, defDVRNIC, "",
+	)
+	if err != nil {
+		return err
+	}
+	dp.Interface = dvrNIC
+
+	dvrVLAN, err := w.promptInt("802.1Q VLAN ID on the DVR port (0 = untagged direct cable, or 1-4094)", dp.VLANID, 0, 4094)
+	if err != nil {
+		return err
+	}
+	dp.VLANID = dvrVLAN
+
+	addrChoice, err := w.selectMenu("How should the Hikvision DVR get its IP on this isolated port?", []string{
+		"Built-in isolated DHCP server on DVR NIC (10.72.16.1/24 -> assigns DVR 10.72.16.10)  [Recommended if DVR uses DHCP]",
+		fmt.Sprintf("Keep DVR's existing hardcoded IP (%s) via conflict-free /32 host route  [Zero changes on Hikvision!]", cfg.DVR.Host),
+		"Custom static isolated subnet (e.g. 10.72.16.1/24 -> DVR 10.72.16.10)",
+	}, 1)
+	if err != nil {
+		return err
+	}
+
+	switch addrChoice {
+	case 1:
+		dp.DHCP = true
+		dp.HostRouteOnly = false
+		dp.LocalCIDR = "10.72.16.1/24"
+		cfg.DVR.Host = "10.72.16.10"
+		fmt.Fprintf(w.opts.Out, "  %s CameraSplit will run an isolated DHCP server strictly on %s giving the DVR %s.\n",
+			w.green("✓"), dp.EffectiveInterface(), w.cyan(cfg.DVR.Host))
+	case 2:
+		dp.DHCP = false
+		dp.HostRouteOnly = true
+		dvrIP, err := w.promptIPv4("Hikvision DVR's current hardcoded IP", cfg.DVR.Host)
+		if err != nil {
+			return err
+		}
+		cfg.DVR.Host = dvrIP
+		// Pick a clean peer IP in the same /24 as the DVR so the DVR answers ARP without a gateway!
+		peerIP := suggestPeerIP(dvrIP)
+		localIP, err := w.promptIPv4("Server IP to assign on the DVR port (same /24 as DVR, routed as /32)", peerIP)
+		if err != nil {
+			return err
+		}
+		dp.LocalCIDR = localIP + "/32"
+		fmt.Fprintf(w.opts.Out, "  %s Traffic to %s will route exclusively out %s (zero conflict with UDM LAN).\n",
+			w.green("✓"), w.cyan(dvrIP), dp.EffectiveInterface())
+	case 3:
+		dp.DHCP = false
+		dp.HostRouteOnly = false
+		cidr, err := w.promptCIDR("Server IP/CIDR on the DVR port", fallbackStr(dp.LocalCIDR, "10.72.16.1/24"))
+		if err != nil {
+			return err
+		}
+		dp.LocalCIDR = cidr
+		dvrIP, err := w.promptIPv4("Hikvision DVR static IP in that subnet", cfg.DVR.Host)
+		if err != nil {
+			return err
+		}
+		cfg.DVR.Host = dvrIP
+	}
+
+	webProxy, err := w.promptYesNo("Expose Hikvision DVR Admin Web UI on your UDM LAN via reverse proxy (:8091 -> DVR :80)?", true)
+	if err != nil {
+		return err
+	}
+	if webProxy {
+		port, err := w.promptInt("DVR Admin Web Proxy port", 8091, 1, 65535)
+		if err != nil {
+			return err
+		}
+		dp.WebProxyListen = fmt.Sprintf(":%d", port)
+	} else {
+		dp.WebProxyListen = ""
+	}
+	return nil
+}
+
+func (w *Wizard) selectHostInterface(title string, ifaces []map[string]string, defIface, excludeIface string) (name, subnet, ip string, err error) {
+	var filtered []map[string]string
+	for _, iface := range ifaces {
+		if excludeIface != "" && iface["name"] == excludeIface {
+			continue
+		}
+		filtered = append(filtered, iface)
+	}
+	if len(filtered) == 0 {
+		name, err = w.promptString(title+" (run `ip -br link` to check)", fallbackStr(defIface, "eno1"), false)
 		return name, "", "", err
 	}
 
-	options := make([]string, 0, len(ifaces)+1)
+	options := make([]string, 0, len(filtered)+1)
 	defaultIdx := 1
-	for i, iface := range ifaces {
-		label := fmt.Sprintf("%-10s  IP %-18s  Subnet %-16s  MAC %s", iface["name"], iface["cidr"], iface["subnet"], iface["mac"])
+	for i, iface := range filtered {
+		linkTag := "NO LINK"
+		if iface["carrier"] == "up" {
+			linkTag = w.green("LINK UP")
+		}
+		addr := iface["cidr"]
+		if addr == "" {
+			addr = "(unassigned)"
+		}
+		label := fmt.Sprintf("%-10s  [%s]  IP %-18s  MAC %s", iface["name"], linkTag, addr, iface["mac"])
 		if iface["name"] == defIface {
 			label += "  [Default]"
 			defaultIdx = i + 1
@@ -642,16 +797,31 @@ func (w *Wizard) selectHostInterface(ifaces []map[string]string, defIface string
 	}
 	options = append(options, "Enter interface name manually")
 
-	choice, err := w.selectMenu("Select your x86 box's parent Ethernet NIC:", options, defaultIdx)
+	choice, err := w.selectMenu(title, options, defaultIdx)
 	if err != nil {
 		return "", "", "", err
 	}
-	if choice <= len(ifaces) {
-		sel := ifaces[choice-1]
+	if choice <= len(filtered) {
+		sel := filtered[choice-1]
 		return sel["name"], sel["subnet"], sel["ip"], nil
 	}
-	name, err = w.promptString("Parent Linux Ethernet interface", fallbackStr(defIface, "eno1"), false)
+	name, err = w.promptString("Ethernet interface name", fallbackStr(defIface, "eno1"), false)
 	return name, "", "", err
+}
+
+func suggestPeerIP(dvrIP string) string {
+	ip := net.ParseIP(dvrIP).To4()
+	if ip == nil {
+		return "192.168.1.254"
+	}
+	peer := make(net.IP, 4)
+	copy(peer, ip)
+	if peer[3] != 254 {
+		peer[3] = 254
+	} else {
+		peer[3] = 253
+	}
+	return peer.String()
 }
 
 func (w *Wizard) configureServices(cfg *config.Config) error {
@@ -729,11 +899,20 @@ func (w *Wizard) printSummary(cfg *config.Config) {
 
 	fmt.Fprintf(w.opts.Out, "  DVR Source      : %s @ %s (HTTP :%d, RTSP :%d, user=%s)\n",
 		cfg.DVR.Model, cfg.DVR.Host, cfg.DVR.HTTPPort, cfg.DVR.RTSPPort, cfg.DVR.Username)
+	if cfg.Network.DVRPort.Enabled {
+		dp := cfg.Network.DVRPort
+		fmt.Fprintf(w.opts.Out, "  DVR Proxy Port  : %s (%s, DHCP=%v, /32-route=%v)\n",
+			dp.EffectiveInterface(), dp.LocalCIDR, dp.DHCP, dp.HostRouteOnly)
+		if dp.WebProxyListen != "" {
+			fmt.Fprintf(w.opts.Out, "  DVR Admin Proxy : http://%s%s -> http://%s:%d\n",
+				w.opts.PrimaryIP(), dp.WebProxyListen, cfg.DVR.Host, cfg.DVR.HTTPPort)
+		}
+	}
 	fmt.Fprintf(w.opts.Out, "  Motion Bridge   : %v\n", cfg.DVR.MotionEvents)
 	fmt.Fprintf(w.opts.Out, "  Network Mode    : %s (WS-Discovery: %v)\n", cfg.Network.Mode, cfg.Network.WSDiscovery)
 	if cfg.Network.Mode == config.NetworkModeMacVLAN && firstCam != nil && lastCam != nil {
-		fmt.Fprintf(w.opts.Out, "  MacVLAN NIC     : %s (%s, gw %s)\n",
-			cfg.Network.Interface, cfg.Network.MacVLAN.Subnet, cfg.Network.MacVLAN.Gateway)
+		fmt.Fprintf(w.opts.Out, "  Uplink NIC      : %s (%s, gw %s)\n",
+			cfg.Network.EffectiveUplinkInterface(), cfg.Network.MacVLAN.Subnet, cfg.Network.MacVLAN.Gateway)
 		fmt.Fprintf(w.opts.Out, "  Virtual Cameras : %d enabled (%s:%d -> %s:%d)\n",
 			enabled, firstCam.BindIP, firstCam.ONVIFPort, lastCam.BindIP, lastCam.ONVIFPort)
 	} else if firstCam != nil && lastCam != nil {
@@ -752,7 +931,7 @@ func (w *Wizard) offerSystemApply(cfg *config.Config) {
 	if !w.opts.IsRoot {
 		fmt.Fprintln(w.opts.Out)
 		fmt.Fprintln(w.opts.Out, w.bold("Next steps to run as a background service on this Linux box:"))
-		if cfg.Network.Mode == config.NetworkModeMacVLAN {
+		if cfg.NeedsNetworkSetup() {
 			fmt.Fprintf(w.opts.Out, "  sudo %s net setup --config %s\n", w.opts.BinaryPath, w.opts.ConfigPath)
 		}
 		fmt.Fprintf(w.opts.Out, "  sudo %s net systemd --binary %s --config %s | sudo tee /etc/systemd/system/camerasplit.service >/dev/null\n",
@@ -763,25 +942,28 @@ func (w *Wizard) offerSystemApply(cfg *config.Config) {
 	}
 
 	fmt.Fprintln(w.opts.Out)
-	if cfg.Network.Mode == config.NetworkModeMacVLAN {
-		applyNet, err := w.promptYesNo("Configure native Linux MacVLAN interfaces & policy routing now?", true)
+	if cfg.NeedsNetworkSetup() {
+		applyNet, err := w.promptYesNo("Configure native Linux NICs (DVR proxy port / VLANs / MacVLAN & routing) now?", true)
 		if err == nil && applyNet {
 			if err := w.opts.SetupNetFn(cfg); err != nil {
-				fmt.Fprintf(w.opts.Out, "%s MacVLAN setup failed: %v\n", w.red("✗"), err)
+				fmt.Fprintf(w.opts.Out, "%s Linux network setup failed: %v\n", w.red("✗"), err)
 			} else {
-				fmt.Fprintf(w.opts.Out, "%s Native Linux MacVLAN interfaces created.\n", w.green("✓"))
+				fmt.Fprintf(w.opts.Out, "%s Native Linux interfaces & routes configured.\n", w.green("✓"))
 			}
 		}
 	}
 
 	installSvc, err := w.promptYesNo("Install, enable, and start the camerasplit systemd service now?", true)
 	if err == nil && installSvc {
-		if err := w.opts.InstallSvcFn(w.opts.BinaryPath, w.opts.ConfigPath, cfg.Network.Mode == config.NetworkModeMacVLAN); err != nil {
+		if err := w.opts.InstallSvcFn(w.opts.BinaryPath, w.opts.ConfigPath, cfg.NeedsNetworkSetup()); err != nil {
 			fmt.Fprintf(w.opts.Out, "%s systemd install failed: %v\n", w.red("✗"), err)
 		} else {
 			fmt.Fprintf(w.opts.Out, "%s camerasplit.service is enabled and running!\n", w.green("✓"))
 			if cfg.Web.Enabled {
 				fmt.Fprintf(w.opts.Out, "\n  Open Web Dashboard : %s\n", w.cyan(fmt.Sprintf("http://%s%s", w.opts.PrimaryIP(), cfg.Web.Listen)))
+			}
+			if cfg.Network.DVRPort.Enabled && cfg.Network.DVRPort.WebProxyListen != "" {
+				fmt.Fprintf(w.opts.Out, "  Open DVR Admin UI  : %s\n", w.cyan(fmt.Sprintf("http://%s%s", w.opts.PrimaryIP(), cfg.Network.DVRPort.WebProxyListen)))
 			}
 			fmt.Fprintln(w.opts.Out, "  View live logs     : journalctl -u camerasplit -f")
 			fmt.Fprintln(w.opts.Out, "  Re-run wizard      : sudo camerasplit setup")
