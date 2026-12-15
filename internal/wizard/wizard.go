@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/BenSR/CameraSplit/internal/config"
+	"github.com/BenSR/CameraSplit/internal/dvrport"
 	"github.com/BenSR/CameraSplit/internal/hikvision"
 	"github.com/BenSR/CameraSplit/internal/network"
 )
@@ -25,23 +27,25 @@ var ErrCancelled = errors.New("setup cancelled by user")
 
 // Options configures I/O and system hooks for the interactive setup wizard (injectable for tests).
 type Options struct {
-	ConfigPath     string
-	BinaryPath     string
-	In             io.Reader
-	Out            io.Writer
-	IsTTY          bool
-	IsRoot         bool
-	NoColor        bool
-	ListIfaces     func() []map[string]string
-	DefaultIface   func() string
-	DefaultGW      func() string
-	PrimaryIP      func() string
-	ActiveSSHFn    func() (string, string)
-	DiscoverFn     func(ctx context.Context, host string, httpPort, rtspPort int, user, pass string) (*hikvision.DiscoveryResult, error)
-	SetupDVRPortFn func(cfg *config.Config) error
-	SetupNetFn     func(cfg *config.Config) error
-	InstallSvcFn   func(binaryPath, configPath string, withNetSetup bool) error
-	StageSvcFn     func(binaryPath, configPath string, withNetSetup bool) error
+	ConfigPath         string
+	BinaryPath         string
+	In                 io.Reader
+	Out                io.Writer
+	IsTTY              bool
+	IsRoot             bool
+	NoColor            bool
+	ListIfaces         func() []map[string]string
+	DefaultIface       func() string
+	DefaultGW          func() string
+	PrimaryIP          func() string
+	ActiveSSHFn        func() (string, string)
+	DiscoverFn         func(ctx context.Context, host string, httpPort, rtspPort int, user, pass string) (*hikvision.DiscoveryResult, error)
+	SetupDVRPortFn     func(cfg *config.Config) error
+	BootstrapDVRDHCPFn func(ctx context.Context, cfg *config.Config) (leased bool, clientMAC string, err error)
+	ProbeDVRFn         func(ctx context.Context, host string, httpPort int) error
+	SetupNetFn         func(cfg *config.Config) error
+	InstallSvcFn       func(binaryPath, configPath string, withNetSetup bool) error
+	StageSvcFn         func(binaryPath, configPath string, withNetSetup bool) error
 }
 
 // Wizard drives an interactive, menu-based configuration & installation flow.
@@ -52,6 +56,7 @@ type Wizard struct {
 	sshIface        string
 	sshIP           string
 	dedicatedCamNIC string
+	dvrUnreachable  bool
 }
 
 // New creates an interactive setup Wizard with sensible defaults for real terminal usage.
@@ -102,6 +107,12 @@ func New(opts Options) *Wizard {
 	}
 	if opts.SetupDVRPortFn == nil {
 		opts.SetupDVRPortFn = network.ApplyDVRPortOnly
+	}
+	if opts.BootstrapDVRDHCPFn == nil {
+		opts.BootstrapDVRDHCPFn = bootstrapDVRDHCP
+	}
+	if opts.ProbeDVRFn == nil {
+		opts.ProbeDVRFn = probeDVRTCP
 	}
 	if opts.SetupNetFn == nil {
 		opts.SetupNetFn = network.ApplySetup
@@ -237,7 +248,7 @@ func (w *Wizard) Run(ctx context.Context) (*config.Config, error) {
 	// Step 2: Appliance Network Wiring (Dual-NIC Management+Camera, Single-NIC, or Isolated DVR Proxy Port)
 	if !discoverOnly {
 		w.section(2, "Appliance Network Wiring (Management DHCP vs Camera Traffic)")
-		if err := w.configurePreSetupDVRPort(cfg); err != nil {
+		if err := w.configurePreSetupDVRPort(ctx, cfg); err != nil {
 			return nil, err
 		}
 	}
@@ -294,6 +305,17 @@ func (w *Wizard) Run(ctx context.Context) (*config.Config, error) {
 }
 
 func (w *Wizard) configureDVR(ctx context.Context, cfg *config.Config) error {
+	// If Step 2 already determined the DVR isn't reachable yet (e.g., isolated DVR port not
+	// brought up or DHCP lease hasn't arrived yet), skip prompting for credentials and live
+	// discovery so the user isn't asked for a login that cannot be tested yet.
+	if w.dvrUnreachable {
+		fmt.Fprintf(w.opts.Out, "%s DVR at %s:%d is not reachable yet — skipping DVR login & live auto-discovery for now.\n",
+			w.yellow("!"), cfg.DVR.Host, cfg.DVR.HTTPPort)
+		fmt.Fprintln(w.opts.Out, "  Once camerasplit is running and the DVR is online, enter credentials & auto-discover via:")
+		fmt.Fprintln(w.opts.Out, "    sudo camerasplit setup   (or the Web Dashboard on :8090)")
+		return nil
+	}
+
 	for {
 		host, err := w.promptString("Hikvision DVR IP address or hostname", cfg.DVR.Host, false)
 		if err != nil {
@@ -312,6 +334,41 @@ func (w *Wizard) configureDVR(ctx context.Context, cfg *config.Config) error {
 			return err
 		}
 		cfg.DVR.RTSPPort = rtspPort
+
+		// Verify the DVR is reachable before asking for credentials and live discovery.
+		if probeErr := w.opts.ProbeDVRFn(ctx, cfg.DVR.Host, cfg.DVR.HTTPPort); probeErr != nil {
+			fmt.Fprintf(w.opts.Out, "%s Cannot reach DVR at %s:%d right now (%v).\n\n",
+				w.yellow("!"), cfg.DVR.Host, cfg.DVR.HTTPPort, probeErr)
+			choice, err := w.selectMenu("How would you like to proceed?", []string{
+				"Skip DVR login for now & continue with default channels (set credentials once DVR is online)",
+				"Re-enter DVR IP / port and retry",
+				"Enter DVR username & password anyway and continue offline",
+			}, 1)
+			if err != nil {
+				return err
+			}
+			switch choice {
+			case 1:
+				w.dvrUnreachable = true
+				return nil
+			case 2:
+				continue
+			case 3:
+				user, err := w.promptString("DVR username", cfg.DVR.Username, false)
+				if err != nil {
+					return err
+				}
+				cfg.DVR.Username = user
+				pass, err := w.promptPassword("DVR password", cfg.DVR.Password != "")
+				if err != nil {
+					return err
+				}
+				if pass != "" {
+					cfg.DVR.Password = pass
+				}
+				return nil
+			}
+		}
 
 		user, err := w.promptString("DVR username", cfg.DVR.Username, false)
 		if err != nil {
@@ -547,7 +604,8 @@ func (w *Wizard) interactiveChannelEditor(cfg *config.Config) error {
 	}
 }
 
-func (w *Wizard) configurePreSetupDVRPort(cfg *config.Config) error {
+func (w *Wizard) configurePreSetupDVRPort(ctx context.Context, cfg *config.Config) error {
+	w.dvrUnreachable = false
 	ifaces := w.opts.ListIfaces()
 	mgmtNIC := w.sshIface
 	if mgmtNIC == "" {
@@ -627,27 +685,46 @@ func (w *Wizard) configurePreSetupDVRPort(cfg *config.Config) error {
 		}
 
 		// Offer to bring up ONLY the DVR proxy NIC right now (never touching SSH uplink or MacVLANs)
-		// so Step 3 can auto-discover the already-connected Hikvision immediately!
-		if w.opts.IsRoot {
-			bringUp, err := w.promptYesNo(
-				fmt.Sprintf("Bring up the DVR proxy port (%s) right now so Step 3 can auto-discover your Hikvision? (SSH uplink untouched)",
-					cfg.Network.DVRPort.EffectiveInterface()),
-				true,
-			)
-			if err != nil {
-				return err
-			}
-			if bringUp {
-				if err := w.opts.SetupDVRPortFn(cfg); err != nil {
-					fmt.Fprintf(w.opts.Out, "%s Could not bring up DVR port yet: %v\n", w.yellow("!"), err)
-				} else {
-					fmt.Fprintf(w.opts.Out, "%s DVR proxy port %s is UP (%s). Your SSH session was untouched.\n",
-						w.green("✓"), cfg.Network.DVRPort.EffectiveInterface(), cfg.Network.DVRPort.LocalCIDR)
-					if cfg.Network.DVRPort.DHCP {
-						fmt.Fprintf(w.opts.Out, "  %s Built-in DHCP activates when camerasplit starts; if the DVR has not leased %s yet, you can skip live discovery in Step 3 and re-run discovery once running.\n",
-							w.dim("Note:"), cfg.DVR.Host)
-					}
-				}
+		// and, if built-in DHCP is selected, hand the Hikvision its IP immediately so Step 3 works live!
+		if !w.opts.IsRoot {
+			w.dvrUnreachable = true
+			return nil
+		}
+
+		bringUp, err := w.promptYesNo(
+			fmt.Sprintf("Bring up the DVR proxy port (%s) right now so Step 3 can auto-discover your Hikvision? (SSH uplink untouched)",
+				cfg.Network.DVRPort.EffectiveInterface()),
+			true,
+		)
+		if err != nil {
+			return err
+		}
+		if !bringUp {
+			w.dvrUnreachable = true
+			return nil
+		}
+		if err := w.opts.SetupDVRPortFn(cfg); err != nil {
+			fmt.Fprintf(w.opts.Out, "%s Could not bring up DVR port yet: %v\n", w.yellow("!"), err)
+			w.dvrUnreachable = true
+			return nil
+		}
+		fmt.Fprintf(w.opts.Out, "%s DVR proxy port %s is UP (%s). Your SSH session was untouched.\n",
+			w.green("✓"), cfg.Network.DVRPort.EffectiveInterface(), cfg.Network.DVRPort.LocalCIDR)
+
+		if cfg.Network.DVRPort.DHCP {
+			fmt.Fprintf(w.opts.Out, "  Waiting up to 12s for Hikvision DVR on %s to lease %s via isolated DHCP...\n",
+				cfg.Network.DVRPort.EffectiveInterface(), w.cyan(cfg.DVR.Host))
+			leased, clientMAC, derr := w.opts.BootstrapDVRDHCPFn(ctx, cfg)
+			if derr != nil {
+				fmt.Fprintf(w.opts.Out, "  %s Temporary DHCP bootstrap failed: %v\n", w.yellow("!"), derr)
+				w.dvrUnreachable = true
+			} else if leased {
+				fmt.Fprintf(w.opts.Out, "  %s Hikvision DVR leased %s (MAC %s) — ready for live discovery!\n",
+					w.green("✓"), w.cyan(cfg.DVR.Host), clientMAC)
+			} else {
+				fmt.Fprintf(w.opts.Out, "  %s No DHCP request received from DVR within 12s — will skip DVR login until camerasplit starts.\n",
+					w.yellow("!"))
+				w.dvrUnreachable = true
 			}
 		}
 		return nil
@@ -1462,4 +1539,72 @@ func fallbackStr(val, def string) string {
 		return val
 	}
 	return def
+}
+
+// probeDVRTCP runs a fast 2-second TCP connect check against the DVR's HTTP/ISAPI port
+// so the wizard doesn't ask for credentials when the DVR cannot be reached yet.
+func probeDVRTCP(ctx context.Context, host string, httpPort int) error {
+	d := net.Dialer{Timeout: 2 * time.Second}
+	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(strings.TrimSpace(host), strconv.Itoa(httpPort)))
+	if err != nil {
+		return err
+	}
+	_ = conn.Close()
+	return nil
+}
+
+// bootstrapDVRDHCP runs CameraSplit's isolated SO_BINDTODEVICE DHCPv4 server briefly during Step 2
+// so a directly-attached Hikvision DVR with DHCP enabled receives its IP (e.g. 10.72.16.10) immediately
+// before Step 3 runs live ISAPI auto-discovery.
+func bootstrapDVRDHCP(ctx context.Context, cfg *config.Config) (bool, string, error) {
+	// If the DVR already holds its lease from an earlier run, skip waiting immediately.
+	if probeDVRTCP(ctx, cfg.DVR.Host, cfg.DVR.HTTPPort) == nil {
+		return true, "already online", nil
+	}
+
+	dp := cfg.Network.DVRPort
+	srvIP, subnet, err := net.ParseCIDR(strings.TrimSpace(dp.LocalCIDR))
+	if err != nil || srvIP == nil {
+		return false, "", fmt.Errorf("invalid DVR port local_cidr %q", dp.LocalCIDR)
+	}
+	leaseIP := net.ParseIP(strings.TrimSpace(cfg.DVR.Host)).To4()
+	if leaseIP == nil {
+		return false, "", fmt.Errorf("invalid DVR lease IP %q", cfg.DVR.Host)
+	}
+
+	quietLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	dhcpSrv, err := dvrport.NewDHCPServer(dvrport.DHCPConfig{
+		Interface: dp.EffectiveInterface(),
+		ServerIP:  srvIP,
+		Subnet:    subnet,
+		LeaseIP:   leaseIP,
+	}, quietLogger)
+	if err != nil {
+		return false, "", err
+	}
+
+	dhcpCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+
+	if err := dhcpSrv.Start(dhcpCtx); err != nil {
+		return false, "", err
+	}
+	defer dhcpSrv.Stop()
+
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-dhcpCtx.Done():
+			return false, "", nil
+		case <-ticker.C:
+			st := dhcpSrv.Stats()
+			if st.LeasesServed > 0 {
+				// Give the DVR's TCP/IP stack a brief moment to apply the newly ACKed IP.
+				time.Sleep(600 * time.Millisecond)
+				return true, st.LastClientMAC, nil
+			}
+		}
+	}
 }
