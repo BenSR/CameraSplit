@@ -169,23 +169,83 @@ Open the embedded Web Dashboard at **`http://<your-x86-box-ip>:8090`**.
 
 ---
 
-## Important DS-7216HUHI-K2 Settings for UniFi Protect
+## UniFi Dream Machine (UDM / UDM Pro / UDM SE) Configuration Guide
+
+Follow these steps in **UniFi Network** and **UniFi Protect** on your UDM so all virtual cameras adopt cleanly and stay rock-solid.
+
+### 1. Reserve a Static IP & Carve Out a DHCP-Free Range (MacVLAN Mode)
+
+In **MacVLAN mode**, each virtual camera gets its own static LAN IP (e.g., `.201` onward). Make sure the UDM's DHCP server will never assign those same IPs to other devices:
+
+1. Open **UniFi Network &rarr; Client Devices**, select your Linux x86 box &rarr; **Settings** &rarr; enable **Fixed IP Address** (e.g., `192.168.1.50`).
+2. Open **UniFi Network &rarr; Settings &rarr; Networks &rarr; [Your LAN or Camera VLAN] &rarr; DHCP Service Management**:
+   - Shrink the **DHCP Range** so there is a clean block of unused IPs for your cameras:
+     - Example for up to ~50 cameras on a `/24`: set **DHCP Range** to `192.168.1.6` – `192.168.1.199`, leaving `192.168.1.201` – `192.168.1.254` free for CameraSplit.
+     - Example for 64+ cameras on a `/24`: set **DHCP Range** to `192.168.1.6` – `192.168.1.120`, leaving `.121` – `.254` free.
+3. Click **Apply Changes**.
+
+### 2. Configure the UDM Switch Port Connected to Your x86 Box
+
+Open **UniFi Network &rarr; UniFi Devices &rarr; [Your UDM or Switch] &rarr; Port Manager** and click the port plugged into your x86 server's uplink NIC (`enp1s0` / `eno1`):
+
+- **Option A — Untagged (x86 box & virtual cameras on the same VLAN/network as Protect):**
+  - **Native VLAN / Network:** Your LAN or Camera VLAN (e.g., `Default` or `Cameras`).
+  - **Tagged VLAN Management:** `Block All` (or `Allow All`).
+- **Option B — Tagged Camera VLAN (keep SSH/Web UI on Management LAN, put virtual cameras on a dedicated Camera VLAN, e.g., VLAN `20`):**
+  - **Native VLAN / Network:** `Default` (your Management LAN — keeps SSH `:22`, Web Dashboard `:8090`, and DVR Admin Proxy `:8091` reachable).
+  - **Tagged VLAN Management:** `Custom` &rarr; allow your Camera VLAN (e.g., `VLAN 20`) — or `Allow All`.
+  - In `camerasplit setup` (or `camerasplit.yaml`), set `network.vlan_id: 20` and set `macvlan.subnet` / `gateway` / `ip_start` to your Camera VLAN's subnet.
+- **Required Port Settings (for MacVLAN Mode):**
+  - **Port Isolation:** **OFF**
+  - **MAC Address Filter / Restrict by MAC:** **OFF** — in MacVLAN mode, your x86 box's single uplink port presents `N + 1` distinct MAC addresses (the host NIC MAC plus one virtual MAC per enabled camera).
+  - **No UDM VLAN needed for the Hikvision DVR:** When using CameraSplit's **Dedicated DVR Proxy Port** (`enp2s0`), the Hikvision is plugged directly into NIC #2 on the x86 box and never touches the UDM.
+
+### 3. Firewall Rules (Only Needed If Cameras Are on a Locked-Down VLAN)
+
+Because UniFi Protect runs locally on the UDM, Protect can reach VLANs hosted on the UDM directly. If you apply custom zone/firewall restrictions on your Camera VLAN:
+
+| Direction | Protocol / Ports | Purpose |
+|---|---|---|
+| UDM / Protect &rarr; Virtual Camera IPs | TCP `8000` (or `8001+` in Multi-Port), TCP `8554` (or `8555+`) | ONVIF SOAP, JPEG snapshots, and RTSP video streams |
+| UDM / Protect &harr; Camera VLAN | UDP `3702` (multicast `239.255.255.250`) | ONVIF WS-Discovery auto-discovery |
+| Admin LAN &rarr; x86 Host IP | TCP `22`, `8090`, `8091` | SSH, CameraSplit Dashboard, and Hikvision DVR Admin Web Proxy |
+
+> **Tip:** WS-Discovery multicast (`239.255.255.250:3702`) only propagates within the same L2 VLAN/network where Protect listens. If cameras don't auto-appear across a separate VLAN, adopt them manually in Protect using **Advanced Adoption** (`<camera-ip>:8000`, or `<x86-ip>:<port>` in Multi-Port mode).
+
+### 4. Enable & Adopt Cameras in UniFi Protect
+
+1. Open **UniFi Protect &rarr; Settings &rarr; System &rarr; Advanced**.
+2. Turn **ON** **Discover Third-Party Cameras**.
+3. Go to **UniFi Devices**:
+   - **MacVLAN Mode (Auto-Discovery):** Each enabled channel appears automatically as its own camera with a unique IP and MAC. Click **Click to Adopt** and enter your DVR/ONVIF username and password.
+   - **Multi-Port Mode / Cross-VLAN (Manual Adoption):** Click the **+** / **Advanced Adoption** option on the UniFi Devices page and enter each camera's `IP:Port` (shown on each camera card in `http://<x86-ip>:8090`).
+4. *(Optional)* Pair adopted cameras with a **UniFi AI Port** for UniFi AI Person/Vehicle/License Plate detections.
+5. *(Note)* If you change resolution, FPS, or codec on a Hikvision channel later, **remove and re-adopt** that camera in UniFi Protect so Protect refreshes the stream profiles.
+
+### 5. Quick UDM / Protect Troubleshooting
+
+| Symptom | Cause & Fix |
+|---|---|
+| Multiple channels collapse into 1 camera in Protect | Protect deduplicates by MAC. Verify `sudo camerasplit net status` shows every `cs_cam*` interface `HEALTHY` with a unique MAC and confirm `sysctl net.ipv4.conf.all.arp_ignore` is `1`. |
+| Camera adopts, but live view is black / spins forever | Channel on the Hikvision DVR is still **H.265** or **H.264+/H.265+ Smart Codec**. Open `http://<x86-ip>:8091` (or your DVR UI) and set the channel's Main & Sub streams to standard **H.264**. |
+| Cameras don't auto-appear in UniFi Devices | Confirm **Discover Third-Party Cameras** is enabled in Protect, confirm the UDM port allows the camera VLAN, or use **Advanced Adoption** with `<camera-ip>:8000`. |
+| Hikvision DVR unreachable over Dedicated DVR Port | Run `sudo camerasplit net setup --config /etc/camerasplit/camerasplit.yaml` and check `journalctl -u camerasplit -f` to see if the DVR grabbed its DHCP lease (or verify `/32` host-route IP matches the DVR's static IP). |
+
+---
+
+## Important Hikvision DVR / NVR Settings for UniFi Protect
 
 1. **Use H.264 (not H.265 / H.265+ / H.264+):**
-   UniFi Protect third-party ONVIF adoption requires standard **H.264**. On your DS-7216HUHI-K2 web interface:
+   UniFi Protect third-party ONVIF adoption requires standard **H.264**. On your Hikvision web interface (or via CameraSplit's `:8091` DVR Admin Proxy):
    - Go to **Configuration &rarr; Video/Audio &rarr; Video**
    - For each channel (Main Stream & Sub-Stream):
      - Set **Video Encoding** to **H.264**
      - Disable **H.264+** / **H.265+** (Smart Codec)
      - Set **I-Frame Interval** to `2 × FPS` (e.g. `30` for 15 fps)
-   - CameraSplit's `discover` command and Web UI automatically detect and highlight any channel still on H.265 or Smart Codec.
+   - CameraSplit's `discover` command, `camerasplit setup` wizard, and Web UI automatically detect and highlight any channel still on H.265 or Smart Codec.
 
-2. **Enable Third-Party Camera Discovery in UniFi Protect:**
-   - Open UniFi Protect &rarr; **Settings &rarr; System &rarr; Discover Third-Party Cameras**
-   - Go to **UniFi Devices** &rarr; click **Adopt** on each discovered channel and enter your DVR credentials (or custom `onvif.username` / `onvif.password` if overridden).
-
-3. **Keep Virtual MACs & UUIDs Unchanged After Adoption:**
-   UniFi Protect binds adopted cameras to their MAC address and ONVIF UUID. CameraSplit generates deterministic MACs (`02:C5:72:16:00:01`..`10`) and UUIDs and preserves them across ISAPI rediscoveries and restarts.
+2. **Keep Virtual MACs & UUIDs Unchanged After Adoption:**
+   UniFi Protect binds adopted cameras to their MAC address and ONVIF UUID. CameraSplit generates deterministic MACs (`02:C5:72:16:XX:YY`) and UUIDs and preserves them across ISAPI rediscoveries and restarts.
 
 ---
 
@@ -193,15 +253,16 @@ Open the embedded Web Dashboard at **`http://<your-x86-box-ip>:8090`**.
 
 | Command | Purpose |
 |---|---|
-| `camerasplit serve --config <file>` | Run all virtual ONVIF cameras, RTSP proxies, WS-Discovery, motion bridge, and Web UI (`SIGHUP` hot-reloads config) |
-| `camerasplit init [flags]` | Generate a 16-channel DS-7216HUHI-K2 config (`--discover` queries the DVR via ISAPI) |
-| `camerasplit discover --dvr-host <ip> ...` | Probe DVR via ISAPI and print channel table + H.265 compatibility warnings |
-| `camerasplit net setup --config <file>` | Create native Linux MacVLAN interfaces (`cs_cam01..16`), ARP isolation sysctls, and policy routes |
-| `camerasplit net teardown --config <file>` | Cleanly remove all CameraSplit MacVLAN interfaces and policy routing rules |
+| `camerasplit setup [--config <file>]` | Interactive menu-driven setup wizard (recommended — auto-detects NICs, cable links, DVR channels, and sets up `systemd`) |
+| `camerasplit serve --config <file>` | Run all virtual ONVIF cameras, RTSP proxies, WS-Discovery, motion bridge, DVR proxy port, and Web UI (`SIGHUP` hot-reloads) |
+| `camerasplit init [flags]` | Non-interactive config generator (`--channels N`, `--discover`, `--mode macvlan\|multiport`) |
+| `camerasplit discover --dvr-host <ip> ...` | Probe DVR/NVR via ISAPI and print channel table + H.265 compatibility warnings |
+| `camerasplit net setup --config <file>` | Create DVR proxy NIC, 802.1Q VLANs, MacVLAN interfaces (`cs_cam*`), ARP isolation sysctls, and policy routes |
+| `camerasplit net teardown --config <file>` | Cleanly remove all CameraSplit MacVLAN/VLAN interfaces and policy routing rules |
 | `camerasplit net status --config <file>` | Verify live Linux interface state, MACs, and IPs |
-| `camerasplit net script --config <file>` | Print the idempotent bash MacVLAN setup script |
+| `camerasplit net script --config <file>` | Print the idempotent bash Linux network setup script |
 | `camerasplit net systemd --config <file>` | Print a ready-to-use `systemd` unit file |
-| `camerasplit validate --config <file>` | Validate YAML config for duplicate MACs, UUIDs, or port collisions |
+| `camerasplit validate --config <file>` | Validate YAML config for duplicate MACs, UUIDs, port collisions, or subnet overflows |
 
 ---
 
