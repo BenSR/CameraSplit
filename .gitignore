@@ -1,0 +1,22 @@
+# Binaries
+/bin/
+/dist/
+/camerasplit
+/camerasplit-*
+*.exe
+
+# Local configs containing real DVR passwords
+camerasplit.yaml
+config.yaml
+*.local.yaml
+.env
+
+# Coverage & build artifacts
+coverage.out
+coverage.html
+*.test
+
+# OS & IDE
+.DS_Store
+.vscode/
+.idea/

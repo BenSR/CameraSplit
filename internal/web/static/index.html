@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CameraSplit — DS-7216HUHI-K2 to UniFi Protect</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-dot"></div>
+      <div>
+        <h1>CameraSplit</h1>
+        <p class="subtitle">Hikvision <span id="hdr-model">DS-7216HUHI-K2</span> &rarr; UniFi Protect Virtual ONVIF Splitter</p>
+      </div>
+    </div>
+    <div class="topbar-meta">
+      <span class="pill" id="pill-mode">Mode: --</span>
+      <span class="pill" id="pill-host">x86_64</span>
+      <span class="pill" id="pill-mem">-- MB RAM</span>
+      <button class="btn btn-secondary" id="btn-refresh">Refresh</button>
+    </div>
+  </header>
+
+  <section class="stats-bar">
+    <div class="stat-card">
+      <span class="stat-label">Virtual Cameras</span>
+      <strong class="stat-val" id="stat-running">-- / --</strong>
+    </div>
+    <div class="stat-card">
+      <span class="stat-label">Active RTSP Streams</span>
+      <strong class="stat-val" id="stat-streams">0</strong>
+    </div>
+    <div class="stat-card">
+      <span class="stat-label">DVR Streamed</span>
+      <strong class="stat-val" id="stat-bytes">0 MB</strong>
+    </div>
+    <div class="stat-card">
+      <span class="stat-label">WS-Discovery Replies</span>
+      <strong class="stat-val" id="stat-wsd">0</strong>
+    </div>
+    <div class="stat-card">
+      <span class="stat-label">DVR Motion Bridge</span>
+      <strong class="stat-val" id="stat-alerts">--</strong>
+    </div>
+    <div class="stat-card">
+      <span class="stat-label">Uptime</span>
+      <strong class="stat-val" id="stat-uptime">0s</strong>
+    </div>
+  </section>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="cameras">Cameras Matrix</button>
+    <button class="tab" data-tab="discover">DVR &amp; Auto-Discover</button>
+    <button class="tab" data-tab="channels">Channels &amp; Ports</button>
+    <button class="tab" data-tab="network">Linux Networking &amp; UniFi Guide</button>
+  </nav>
+
+  <main class="container">
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- TAB 1: CAMERAS MATRIX -->
+    <section id="tab-cameras" class="tab-panel active">
+      <div class="panel-header">
+        <div>
+          <h2>Virtual ONVIF Cameras</h2>
+          <p class="muted">Each enabled channel runs an independent ONVIF Profile S server + RTSP proxy with its own unique MAC &amp; UUID for UniFi Protect.</p>
+        </div>
+        <div class="actions">
+          <button class="btn btn-secondary" id="btn-refresh-thumbs">Refresh Snapshots</button>
+        </div>
+      </div>
+      <div id="camera-grid" class="camera-grid"></div>
+    </section>
+
+    <!-- TAB 2: DVR & AUTO-DISCOVER -->
+    <section id="tab-discover" class="tab-panel">
+      <div class="card">
+        <h2>Hikvision DS-7216HUHI-K2 Connection</h2>
+        <p class="muted">Enter your DVR IP and credentials to auto-discover all 16 BNC channels, names, resolutions, framerates, and check for H.265 compatibility issues.</p>
+        <div class="form-grid">
+          <label>DVR IP / Hostname
+            <input type="text" id="dvr-host" placeholder="192.168.1.64" />
+          </label>
+          <label>HTTP Port (ISAPI)
+            <input type="number" id="dvr-http-port" value="80" />
+          </label>
+          <label>RTSP Port
+            <input type="number" id="dvr-rtsp-port" value="554" />
+          </label>
+          <label>Username
+            <input type="text" id="dvr-username" value="admin" />
+          </label>
+          <label>Password
+            <input type="password" id="dvr-password" placeholder="DVR password" />
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="dvr-motion-events" checked />
+            Bridge Hikvision VMD Motion Events to UniFi Protect
+          </label>
+        </div>
+        <div class="actions" style="margin-top: 16px;">
+          <button class="btn btn-primary" id="btn-discover">Auto-Discover DVR Channels</button>
+          <button class="btn btn-secondary" id="btn-save-dvr">Save DVR Settings &amp; Reload</button>
+        </div>
+      </div>
+
+      <div id="discover-results" class="card hidden" style="margin-top: 16px;">
+        <div class="panel-header">
+          <div>
+            <h3>Discovered Channels — <span id="disc-device-summary"></span></h3>
+            <p class="muted" id="disc-warnings"></p>
+          </div>
+          <button class="btn btn-primary" id="btn-apply-discover">Apply Discovered Channels &amp; Reload</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Ch</th>
+                <th>Name</th>
+                <th>Signal</th>
+                <th>Main Stream</th>
+                <th>Sub Stream</th>
+                <th>Codec / Compatibility</th>
+              </tr>
+            </thead>
+            <tbody id="disc-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: CHANNELS & PORTS -->
+    <section id="tab-channels" class="tab-panel">
+      <div class="card">
+        <div class="panel-header">
+          <div>
+            <h2>Channel Mapping &amp; Ports</h2>
+            <p class="muted">Keep MAC addresses stable once adopted in UniFi Protect — Protect identifies each camera by its MAC.</p>
+          </div>
+          <div class="actions">
+            <button class="btn btn-primary" id="btn-save-channels">Save Changes &amp; Hot-Reload</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>On</th>
+                <th>Ch</th>
+                <th>Camera Name</th>
+                <th>MAC Address</th>
+                <th>Bind IP (MacVLAN)</th>
+                <th>ONVIF Port</th>
+                <th>RTSP Port</th>
+                <th>Main RTSP Path</th>
+                <th>Resolution</th>
+                <th>Codec</th>
+              </tr>
+            </thead>
+            <tbody id="channels-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: LINUX NETWORKING & UNIFI GUIDE -->
+    <section id="tab-network" class="tab-panel">
+      <div class="two-col">
+        <div class="card">
+          <h2>Bare-Metal Linux Networking Mode</h2>
+          <p class="muted">Running directly on your dedicated x86_64 Linux machine gives you two rock-solid modes:</p>
+          <div class="form-grid" style="margin-top:12px;">
+            <label>Network Mode
+              <select id="net-mode">
+                <option value="multiport">Multi-Port (Single IP, Ports 8001–8016)</option>
+                <option value="macvlan">Native Linux MacVLAN (16 Real MACs &amp; Dedicated LAN IPs — Recommended)</option>
+                <option value="static_ips">Static Pre-Configured IPs</option>
+              </select>
+            </label>
+            <label>Parent Ethernet Interface
+              <input type="text" id="net-iface" placeholder="e.g. eno1 or eth0" />
+            </label>
+            <label>Advertise IP (Multi-Port mode)
+              <input type="text" id="net-advertise-ip" placeholder="Auto-detected host LAN IP" />
+            </label>
+            <label>MacVLAN Subnet (CIDR)
+              <input type="text" id="net-subnet" placeholder="192.168.1.0/24" />
+            </label>
+            <label>MacVLAN Gateway
+              <input type="text" id="net-gateway" placeholder="192.168.1.1" />
+            </label>
+            <label>MacVLAN First Camera IP (Ch 1)
+              <input type="text" id="net-ip-start" placeholder="192.168.1.201" />
+            </label>
+            <label>ONVIF Auth Mode
+              <select id="onvif-auth-mode">
+                <option value="validate">Validate Credentials (Default)</option>
+                <option value="passthrough">Passthrough (Accept Any ONVIF Auth)</option>
+                <option value="none">No ONVIF Auth</option>
+              </select>
+            </label>
+            <label>RTSP Proxy Mode
+              <select id="rtsp-mode">
+                <option value="passthrough">Zero-Copy TCP Passthrough (Fastest)</option>
+                <option value="rewrite">RTSP URI Rewrite Mode</option>
+              </select>
+            </label>
+          </div>
+          <div class="actions" style="margin-top:16px;">
+            <button class="btn btn-primary" id="btn-save-network">Save Network Config &amp; Reload</button>
+          </div>
+          <div id="host-ifaces-box" class="info-box" style="margin-top:16px;"></div>
+        </div>
+
+        <div class="card">
+          <h2>UniFi Protect Adoption Checklist</h2>
+          <ol class="guide-list">
+            <li><strong>Set DS-7216HUHI-K2 channels to H.264</strong>: On the DVR web UI go to <em>Configuration &rarr; Video/Audio &rarr; Video</em> and set Video Encoding to <code>H.264</code> (disable <code>H.264+</code>/<code>H.265+</code>). UniFi Protect third-party ONVIF requires H.264.</li>
+            <li><strong>Enable Third-Party Discovery in UniFi Protect</strong>: Go to <em>UniFi Protect &rarr; Settings &rarr; System &rarr; Discover Third-Party Cameras</em>.</li>
+            <li><strong>Auto-Discovery (MacVLAN Mode)</strong>: All 16 channels appear automatically in UniFi Devices as separate cameras with unique MACs &amp; IPs. Click <em>Adopt</em> and enter your DVR/ONVIF username &amp; password.</li>
+            <li><strong>Manual Adoption (Multi-Port Mode)</strong>: Click <em>Advanced Adoption</em> in UniFi Protect and add each camera as <code>&lt;host-ip&gt;:8001</code> through <code>&lt;host-ip&gt;:8016</code>.</li>
+          </ol>
+
+          <h3 style="margin-top:18px;">Native Linux MacVLAN Setup Script</h3>
+          <p class="muted">Run once (or let systemd run <code>camerasplit net setup</code> automatically on boot):</p>
+          <pre class="code-block" id="macvlan-script">Loading...</pre>
+
+          <h3 style="margin-top:18px;">systemd Service Unit (<code>/etc/systemd/system/camerasplit.service</code>)</h3>
+          <pre class="code-block" id="systemd-unit">Loading...</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- DIAGNOSTIC MODAL -->
+  <div id="diag-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="panel-header">
+        <h3 id="diag-title">Channel Diagnostics</h3>
+        <button class="btn btn-secondary" id="diag-close">Close</button>
+      </div>
+      <div id="diag-body"></div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
