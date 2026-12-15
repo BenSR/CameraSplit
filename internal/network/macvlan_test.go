@@ -200,4 +200,15 @@ func TestDedicatedCameraNICUntaggedBringUp(t *testing.T) {
 	}
 }
 
+func TestProcAncestorSSHParsing(t *testing.T) {
+	env := []byte("HOME=/home/user\x00SSH_CONNECTION=192.168.0.40 57271 192.168.0.90 22\x00SHELL=/bin/bash\x00")
+	if got := extractEnvVar(env, "SSH_CONNECTION"); got != "192.168.0.40 57271 192.168.0.90 22" {
+		t.Errorf("extractEnvVar got %q", got)
+	}
+	stat := "2045 (sudo (rs)) S 1821 2045 1821 34816 2045 4194304"
+	if ppid := parsePPIDFromProcStat(stat); ppid != 1821 {
+		t.Errorf("parsePPIDFromProcStat got %d, want 1821", ppid)
+	}
+}
+
 

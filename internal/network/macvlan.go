@@ -312,10 +312,66 @@ func ApplyDVRPortOnly(cfg *config.Config) error {
 	return nil
 }
 
-// DetectActiveSSHInterface inspects $SSH_CONNECTION (set by OpenSSH) and returns the
-// Linux interface name and IP currently carrying the user's SSH session, if any.
+// DetectActiveSSHInterface inspects $SSH_CONNECTION (walking /proc ancestor environments
+// when sudo / sudo-rs strips environment variables) and returns the Linux interface name
+// and IP currently carrying the user's SSH session, if any.
 func DetectActiveSSHInterface() (ifaceName, serverIP string) {
-	return detectSSHInterfaceFromEnv(os.Getenv("SSH_CONNECTION"))
+	if v := os.Getenv("SSH_CONNECTION"); v != "" {
+		return detectSSHInterfaceFromEnv(v)
+	}
+	if v := findSSHConnectionInAncestors(os.Getppid(), 8); v != "" {
+		return detectSSHInterfaceFromEnv(v)
+	}
+	return "", ""
+}
+
+func findSSHConnectionInAncestors(startPID, maxDepth int) string {
+	pid := startPID
+	for depth := 0; depth < maxDepth && pid > 1; depth++ {
+		if envBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid)); err == nil {
+			if val := extractEnvVar(envBytes, "SSH_CONNECTION"); val != "" {
+				return val
+			}
+		}
+		statBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			break
+		}
+		ppid := parsePPIDFromProcStat(string(statBytes))
+		if ppid <= 1 || ppid == pid {
+			break
+		}
+		pid = ppid
+	}
+	return ""
+}
+
+func extractEnvVar(procEnviron []byte, key string) string {
+	prefix := key + "="
+	for _, entry := range strings.Split(string(procEnviron), "\x00") {
+		if strings.HasPrefix(entry, prefix) {
+			return strings.TrimSpace(entry[len(prefix):])
+		}
+	}
+	return ""
+}
+
+func parsePPIDFromProcStat(stat string) int {
+	// /proc/<pid>/stat format: "<pid> (<comm>) <state> <ppid> ..."
+	// comm may contain spaces or parentheses, so anchor on the final ')'.
+	idx := strings.LastIndexByte(stat, ')')
+	if idx < 0 || idx+1 >= len(stat) {
+		return 0
+	}
+	fields := strings.Fields(stat[idx+1:])
+	if len(fields) < 2 {
+		return 0
+	}
+	ppid, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0
+	}
+	return ppid
 }
 
 func detectSSHInterfaceFromEnv(sshConn string) (ifaceName, serverIP string) {

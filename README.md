@@ -55,7 +55,7 @@ UniFi Protect's third-party ONVIF support only adopts **one camera (1 HQ + 1 LQ 
 SSH into your Linux x86_64 box (DietPi / Ubuntu / Debian) and run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/BenSR/CameraSplit/main/scripts/get-camerasplit.sh | sudo bash
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/BenSR/CameraSplit/main/scripts/get-camerasplit.sh)"
 ```
 
 This automatically:
@@ -203,7 +203,7 @@ The cleanest way to run CameraSplit on a dedicated multi-NIC x86 appliance is to
    ```
 3. **Run the one-line installer & interactive wizard:**
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/BenSR/CameraSplit/main/scripts/get-camerasplit.sh | sudo bash
+   sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/BenSR/CameraSplit/main/scripts/get-camerasplit.sh)"
    ```
    Inside the 7-step wizard:
    - The banner confirms **`Active SSH : enp1s0 (<ip>) — PROTECTED`**.

@@ -2,11 +2,11 @@
 set -euo pipefail
 
 # CameraSplit One-Line Bare-Metal Linux Installer
-# Usage:
-#   curl -fsSL https://raw.githubusercontent.com/BenSR/CameraSplit/main/scripts/get-camerasplit.sh | sudo bash
+# Usage (recommended — keeps real TTY for interactive setup on Ubuntu sudo/sudo-rs):
+#   sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/BenSR/CameraSplit/main/scripts/get-camerasplit.sh)"
 #
 # Environment overrides:
-#   CAMERASPLIT_VERSION=v1.1.0   Pin a specific release tag (default: latest)
+#   CAMERASPLIT_VERSION=v1.5.1   Pin a specific release tag (default: latest)
 #   CAMERASPLIT_CONFIG=/etc/camerasplit/camerasplit.yaml
 #   NO_SETUP=1                   Install binary only without launching interactive setup wizard
 
@@ -16,8 +16,8 @@ CFG_FILE="${CAMERASPLIT_CONFIG:-/etc/camerasplit/camerasplit.yaml}"
 VERSION="${CAMERASPLIT_VERSION:-latest}"
 
 if [[ $EUID -ne 0 ]]; then
-  echo "This installer needs root privileges. Run with sudo:"
-  echo "  curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/get-camerasplit.sh | sudo bash"
+  echo "This installer needs root privileges. Run with:"
+  echo "  sudo bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/get-camerasplit.sh)\""
   exit 1
 fi
 
@@ -71,13 +71,15 @@ if [[ "${NO_SETUP:-0}" == "1" ]]; then
   exit 0
 fi
 
-# Reattach stdin to /dev/tty so interactive menus work seamlessly even when invoked via `curl ... | sudo bash`.
-if [[ -r /dev/tty ]]; then
+# Only auto-launch the interactive wizard when stdin & stdout are real TTYs.
+# Piped invocations like `curl ... | sudo bash` allocate an isolated PTY under Ubuntu's
+# sudo / sudo-rs (`use_pty`) where `</dev/tty` hangs waiting for input.
+if [[ -t 0 && -t 1 ]]; then
   echo ""
   echo "Launching interactive CameraSplit setup wizard..."
-  "${BIN_DEST}" setup --config "${CFG_FILE}" </dev/tty
+  exec "${BIN_DEST}" setup --config "${CFG_FILE}"
 else
   echo ""
-  echo "No interactive TTY detected. Complete setup by running:"
+  echo "Next step — launch the interactive setup wizard:"
   echo "  sudo camerasplit setup --config ${CFG_FILE}"
 fi
